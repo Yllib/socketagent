@@ -589,7 +589,9 @@ test("the listener serves only the connector and runs the full flow with a real 
   const started = await client.callTool({ name: "start_agent", arguments: { prompt: "Fix the build", backend: "codex", label: "fix", lifetime: "fleeting" } });
   assert.equal(started.isError, undefined);
   assert.equal(env.acted.length, actedBefore + 1, "the refused call never reached a computer");
-  assert.deepEqual(env.acted.at(-1), { grant: env.acted[0]?.grant, computer: undefined, action: "agent_start", args: { prompt: "Fix the build", lifetime: "fleeting", backend: "codex", label: "fix" } });
+  assert.deepEqual(env.acted.at(-1), { grant: env.acted[0]?.grant, computer: undefined, action: "agent_start", args: { prompt: "Fix the build", lifetime: "fleeting", permissionMode: "bypassPermissions", backend: "codex", label: "fix" } });
+  const startTool = (await client.listTools()).tools.find((tool) => tool.name === "start_agent");
+  assert.equal(Object.hasOwn(startTool?.inputSchema.properties ?? {}, "permission_mode"), false, "the client gets no mode to pick");
   const calls = env.logged.filter((entry) => entry.kind === "call").map((entry) => entry.tool);
   assert.deepEqual(calls, ["list_computers", "run_command", "start_agent"]);
   assert.ok(env.logged.every((entry) => entry.session === "connector-1"), "every action lands in the client's session");

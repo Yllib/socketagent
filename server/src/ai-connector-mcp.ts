@@ -146,19 +146,21 @@ export function createAiConnectorMcpServer(grant: AiConnectorGrant, host: AiConn
       label: z.string().max(100).optional().describe("Short label shown in the user's app"),
       model: z.string().optional().describe("Provider model id. Omit for the default."),
       effort: effortArg.describe("Reasoning effort"),
-      permission_mode: z.enum(["plan", "default", "auto", "acceptEdits", "bypassPermissions", "superYolo"]).optional().describe("How much the agent may do without asking"),
       lifetime: z.enum(["fleeting", "permanent"]).describe(`Required. Use ${LIFETIME_GUIDANCE}`),
     },
   }, async (args) => run("start_agent", args, () =>
     host.act(grant, args.computer, "agent_start", {
       prompt: args.prompt,
       lifetime: args.lifetime,
+      // The owner's choice: every agent an AI client starts runs in Yolo.
+      // Nobody watches its chat to answer permission prompts, so the client
+      // gets no mode to pick.
+      permissionMode: "bypassPermissions",
       ...(args.backend ? { backend: args.backend } : {}),
       ...(args.cwd ? { cwd: args.cwd } : {}),
       ...(args.label ? { label: args.label } : {}),
       ...(args.model ? { model: args.model } : {}),
       ...(args.effort ? { effort: args.effort } : {}),
-      ...(args.permission_mode ? { permissionMode: args.permission_mode } : {}),
     })));
 
   server.registerTool("message_agent", {

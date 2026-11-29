@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { fileTransferVersion } from "./file-transfer-wire";
 import { matchProtectedPath } from "./protected-files";
 import { checkMacosFileAccess, isMacosProtectedUserPath } from "./macos-permissions";
 
@@ -20,6 +21,8 @@ export interface FileManagerEntry {
   kind: FileManagerEntryKind;
   size?: number;
   modifiedAt?: string;
+  /** A file's download version, the one its transfers carry. The app compares it with the copy it saved. */
+  version?: string;
   hidden: boolean;
   extension?: string;
   mimeType?: string;
@@ -243,6 +246,7 @@ function fileManagerEntry(
     kind,
     hidden: name.startsWith("."),
     ...(itemStat ? { size: itemStat.size, modifiedAt: itemStat.mtime.toISOString() } : {}),
+    ...(itemStat && kind === "file" ? { version: fileTransferVersion(itemStat) } : {}),
     ...(ext ? { extension: ext } : {}),
     mediaKind: ext ? classifyMedia(ext) : "other",
     ...(ext ? { mimeType: mimeForExtension(ext) } : {}),

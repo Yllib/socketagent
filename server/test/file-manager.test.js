@@ -10,6 +10,7 @@ const {
   statFileManagerPath,
   writeFileManagerText,
 } = require("#server/file-manager");
+const { fileTransferVersion } = require("#server/file-transfer-wire");
 
 test("directory listing is asynchronous and includes visible entries", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "socketagent-files-"));
@@ -44,6 +45,23 @@ test("direct stat inspects one file without listing its parent", async (t) => {
   assert.equal(entry.name, "preview.html");
   assert.equal(entry.kind, "file");
   assert.equal(entry.mediaKind, "code");
+});
+
+test("file entries carry the download version, which changes when the file is rebuilt", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "socketagent-version-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const filePath = path.join(root, "app-release.apk");
+  fs.writeFileSync(filePath, "first build");
+  fs.mkdirSync(path.join(root, "folder"));
+
+  const listing = await listFileManagerDirectory({ defaultCwd: root });
+  const first = listing.entries.find((entry) => entry.name === "app-release.apk");
+  assert.equal(first.version, fileTransferVersion(fs.statSync(filePath)));
+  assert.equal(listing.entries.find((entry) => entry.name === "folder").version, undefined);
+
+  fs.writeFileSync(filePath, "second build, longer");
+  const rebuilt = await statFileManagerPath({ filePath, defaultCwd: root });
+  assert.notEqual(rebuilt.version, first.version);
 });
 
 test("paginated directory listings stat and return only the requested page", async (t) => {

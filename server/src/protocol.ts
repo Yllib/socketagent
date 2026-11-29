@@ -3016,6 +3016,8 @@ export interface FileManagerEntry {
   kind: "directory" | "file" | "symlink" | "other";
   size?: number;
   modifiedAt?: string;
+  /** A file's download version (fileVersion on its transfers), so the app can tell its saved copy is out of date. */
+  version?: string;
   hidden: boolean;
   extension?: string;
   mimeType?: string;

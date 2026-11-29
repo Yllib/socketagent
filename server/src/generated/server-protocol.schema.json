@@ -5838,6 +5838,9 @@
         "modifiedAt": {
           "type": "string"
         },
+        "version": {
+          "type": "string"
+        },
         "hidden": {
           "type": "boolean"
         },

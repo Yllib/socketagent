@@ -106,7 +106,7 @@ import { parseStoredData } from "./stored-data";
 import { rotateAuthTokenInEnv, writeEnvValue } from "./env-file";
 import { PairingResetGate, answerPairingResetRequest } from "./pairing-reset-request";
 import { parseClientMessage, rejectedMessageText } from "./client-message";
-import { listBackendConfigFiles, readBackendConfigFile, writeBackendConfigFile } from "./backend-config-files";
+import { guardBackendConfigFiles, listBackendConfigFiles, readBackendConfigFile, writeBackendConfigFile } from "./backend-config-files";
 import {
   KeyPair,
   SESSION_KEY_VERSION,
@@ -583,6 +583,10 @@ console.log(`[Devices] Registry mode: ${deviceRegistry.mode} (${deviceRegistry.l
 // A time-limited link that ran out is dropped from the file here, not by
 // whichever read notices it first: a read can come from an unproved handshake.
 setInterval(() => deviceRegistry.pruneExpired(), 60_000).unref();
+// Before any Codex or Claude process starts, so a config a crash zeroed is
+// back first. The repeat keeps the last good copy recent.
+guardBackendConfigFiles();
+setInterval(guardBackendConfigFiles, 10 * 60_000).unref();
 
 // The room ID: the relay room, and part of every device handshake with or
 // without a relay. The name is historical. Read from .env or made here.

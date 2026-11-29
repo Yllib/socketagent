@@ -4,6 +4,9 @@ import * as os from "os";
 import * as path from "path";
 import { TomlError, parse as parseToml } from "smol-toml";
 import type { Backend, BackendConfigFile, BackendConfigFormat } from "./protocol";
+import { socketAgentDataPath } from "./socket-agent-paths";
+import { reportStateFileIssue, setAsideDamagedFile, writeStateFile } from "./state-file";
+import { errorMessage } from "./value-guards";
 
 /**
  * The config files the app's config manager may read and write. The app only
@@ -187,7 +190,7 @@ export function writeBackendConfigFile(id: unknown, content: unknown, expectedVe
   fs.mkdirSync(dir, { recursive: true });
   const temp = path.join(dir, `.${path.basename(target)}.socketagent-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
   try {
-    fs.writeFileSync(temp, bytes, { mode: before ? before.mode & 0o777 : 0o600 });
+    writeFlushed(temp, bytes, before ? before.mode & 0o777 : 0o600);
     fs.renameSync(temp, target);
   } catch (error: unknown) {
     fs.rmSync(temp, { force: true });
@@ -195,4 +198,76 @@ export function writeBackendConfigFile(id: unknown, content: unknown, expectedVe
   }
   const after = statFile(filePath);
   return { ok: true, file: describe(spec, filePath, after, versionOf(bytes)) };
+}
+
+/** Writes [bytes] and flushes them, so a power cut after the rename can't leave zeros. */
+function writeFlushed(file: string, bytes: Buffer, mode: number): void {
+  const fd = fs.openSync(file, "w", mode);
+  try {
+    fs.writeFileSync(fd, bytes);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Where the last good copy of each config file is kept. */
+function lastGoodPath(spec: BackendConfigSpec): string {
+  return socketAgentDataPath("backend-config", `${spec.id}.last-good`);
+}
+
+/** What a power cut leaves when the size reached the disk and the data did not. */
+function isZeroed(bytes: Buffer): boolean {
+  return bytes.length > 0 && bytes.every((byte) => byte === 0);
+}
+
+/**
+ * Keeps each config file safe from a crash. Codex and Claude Code write
+ * these themselves, without flushing, so a power cut soon after a write can
+ * leave the old length in zero bytes. A file that loads is copied aside as
+ * its last good version. A zeroed one is set aside as
+ * `<file>.damaged-<time>`, the last good copy takes its place, and the
+ * computer's issues list says so. A file the user broke by hand is left
+ * alone: only zeros mean a crash. Runs at startup and every few minutes.
+ */
+export function guardBackendConfigFiles(): void {
+  for (const spec of SPECS) {
+    const filePath = specPath(spec);
+    try {
+      guardFile(spec, filePath);
+    } catch (error: unknown) {
+      console.warn(`[BackendConfig] Could not check ${filePath}: ${errorMessage(error)}`);
+    }
+  }
+}
+
+function guardFile(spec: BackendConfigSpec, filePath: string): void {
+  if (!statFile(filePath)) return;
+  const bytes = fs.readFileSync(filePath);
+  const lastGood = lastGoodPath(spec);
+  if (!isZeroed(bytes)) {
+    if (bytes.length > BACKEND_CONFIG_MAX_BYTES) return;
+    const text = bytes.toString("utf8");
+    try {
+      validateContent(spec, text);
+    } catch {
+      return;
+    }
+    if (!fs.existsSync(lastGood) || !fs.readFileSync(lastGood).equals(bytes)) writeStateFile(lastGood, text);
+    return;
+  }
+  const saved = fs.existsSync(lastGood) ? fs.readFileSync(lastGood) : undefined;
+  if (!saved || isZeroed(saved)) {
+    reportStateFileIssue(filePath, "error", `${spec.name} is all zero bytes, as a crash or power cut leaves a file written just before it. SocketAgent has no earlier copy to put back. Restore it from a backup or set it up again.`);
+    return;
+  }
+  // A symlinked config, as in a dotfiles setup, is restored through to its target.
+  const target = fs.realpathSync(filePath);
+  const savedAt = fs.statSync(lastGood).mtime.toLocaleString();
+  const mode = fs.statSync(target).mode & 0o777;
+  const setAside = setAsideDamagedFile(target);
+  const temp = path.join(path.dirname(target), `.${path.basename(target)}.socketagent-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+  writeFlushed(temp, saved, mode);
+  fs.renameSync(temp, target);
+  reportStateFileIssue(filePath, "warning", `${spec.name} was all zero bytes after a crash, so SocketAgent put back the copy saved ${savedAt}. Changes made after that are lost. The damaged file is ${setAside}.`);
 }

@@ -116,3 +116,37 @@ test("saving a symlinked config writes its target and keeps the link", { skip: p
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("a config a crash zeroed is put back from its last good copy; a broken edit is left alone", () => {
+  const { guardBackendConfigFiles } = require("#server/backend-config-files");
+  const { stateFileIssues } = require("#server/state-file");
+  const config = path.join(codexHome, "config.toml");
+  fs.writeFileSync(config, 'model = "gpt-5"\n[features]\nhooks = true\n');
+  guardBackendConfigFiles();
+
+  // A hand edit that doesn't parse stays, and the last good copy keeps the good version.
+  fs.writeFileSync(config, "model = \n");
+  guardBackendConfigFiles();
+  assert.equal(fs.readFileSync(config, "utf8"), "model = \n");
+
+  // The old length in zero bytes, as a power cut leaves it.
+  fs.writeFileSync(config, Buffer.alloc(3581));
+  guardBackendConfigFiles();
+  assert.equal(fs.readFileSync(config, "utf8"), 'model = "gpt-5"\n[features]\nhooks = true\n');
+  const damaged = fs.readdirSync(codexHome).filter((name) => name.startsWith("config.toml.damaged-"));
+  assert.equal(damaged.length, 1);
+  assert.equal(fs.statSync(path.join(codexHome, damaged[0])).size, 3581);
+  const issue = stateFileIssues().find((entry) => entry.file === config);
+  assert.equal(issue?.severity, "warning");
+  assert.match(issue?.message ?? "", /all zero bytes after a crash/);
+
+  // Zeroed with no earlier copy: nothing to put back, so it is reported as an error.
+  const settings = path.join(claudeDir, "settings.json");
+  const { socketAgentDataPath } = require("#server/socket-agent-paths");
+  fs.rmSync(socketAgentDataPath("backend-config", "claude-settings.last-good"), { force: true });
+  fs.writeFileSync(settings, Buffer.alloc(40));
+  guardBackendConfigFiles();
+  assert.equal(fs.statSync(settings).size, 40);
+  assert.equal(stateFileIssues().find((entry) => entry.file === settings)?.severity, "error");
+  fs.rmSync(settings);
+});

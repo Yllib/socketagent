@@ -103,6 +103,7 @@ import { recordRateLimitEvent } from "./rate-limit-cache";
 
 import { isRestartContinuationPrompt } from "./restart-recovery";
 import { promptTitle } from "./prompt-title";
+import { toolCallPreview } from "./tool-preview";
 import { isJavaScriptRuntimeFile, resolveClaudeExecutable, type ClaudeExecutableInfo } from "./claude-executable";
 export type { ClaudeExecutableInfo, ClaudeExecutableSource } from "./claude-executable";
 
@@ -5734,10 +5735,10 @@ export class ClaudeSession {
                   uuid: message.uuid || undefined,
                 });
 
-                // Update preview with tool call description
-                const inp = toolInput;
-                const previewDesc = [inp.file_path, inp.command, inp.pattern, inp.query, inp.prompt].find((value) => typeof value === "string" && value.length > 0) || "";
-                this._lastPreview = `[${block.name}] ${previewDesc}`.slice(0, 200);
+                // The session list shows what the agent is doing in words.
+                if (!message.parent_tool_use_id) {
+                  this._lastPreview = toolCallPreview(block.name, toolInput).slice(0, 200);
+                }
                 this.onActivity?.();
 
                 // Track Read tool file paths for image extraction

@@ -18,6 +18,8 @@ class FakeRelay {
     /** @type {(() => Promise<void>) | null} runs once just before the next PUT is applied */
     this.beforeNextPut = null;
     this.puts = 0;
+    /** How many of the next requests never answer, ignoring the abort signal, like a lost fetch. */
+    this.hangNext = 0;
   }
 
   /** @param {string} boardId */
@@ -34,6 +36,10 @@ class FakeRelay {
 
   /** @type {import("#server/project-board-relay").BoardFetch} */
   fetch = async (url, init) => {
+    if (this.hangNext > 0) {
+      this.hangNext--;
+      return new Promise(() => {});
+    }
     if (this.down) throw new TypeError("fetch failed");
     const parsed = new URL(url);
     const body = init.body ?? "";

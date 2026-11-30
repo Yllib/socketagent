@@ -35,10 +35,14 @@ function boardKeys(boardSecret) {
   return deriveBoardKeys(bytes);
 }
 
-/** One computer: its own data folder and store, all talking to [relay]. */
-/** @param {FakeRelay} relay @param {string} [dataDir] */
-function computer(relay, dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "socketagent-boards-"))) {
-  return { dataDir, store: new ProjectBoardStore({ dataDir, relayUrl: RELAY_URL, fetch: relay.fetch }) };
+/**
+ * One computer: its own data folder and store, all talking to [relay].
+ * @param {FakeRelay} relay
+ * @param {string} [dataDir]
+ * @param {{ requestTimeoutMs?: number, stallMs?: number }} [timeouts]
+ */
+function computer(relay, dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "socketagent-boards-")), timeouts = {}) {
+  return { dataDir, store: new ProjectBoardStore({ dataDir, relayUrl: RELAY_URL, fetch: relay.fetch, ...timeouts }) };
 }
 
 /** @param {string} title */
@@ -248,6 +252,34 @@ test("writes wait in the outbox while the relay is down and survive a restart", 
   assert.equal(relay.puts, 1);
   const [recordId] = [...relay.board(boardKeys(s).boardId).records.keys()];
   assert.equal(relayRecord(relay, s, recordId).title, "Check the deploy");
+});
+
+test("a relay request that never answers fails at its deadline and the change is sent later", async () => {
+  const relay = new FakeRelay();
+  const s = secret();
+  const writer = chat("Lost request");
+  const a = computer(relay, undefined, { requestTimeoutMs: 100 });
+  a.store.replaceGrants([grant("p_app", s, [writer])]);
+  // The tool's sync and the write's own pull both hang.
+  relay.hangNext = 2;
+  const saved = ok(await tool(a.store, writer, { action: "create", title: "Check the deploy", status: "doing" }));
+  assert.match(String(saved.message), /Saved on this computer/);
+  assert.deepEqual(await a.store.board("p_app")?.sync(), { online: true, pending: 0 });
+  assert.equal(relay.puts, 1);
+});
+
+test("a board operation that stalls is abandoned and later ones still run", async () => {
+  const relay = new FakeRelay();
+  const s = secret();
+  const writer = chat("Stalled sync");
+  // The stall limit is shorter than a request's deadline, so the watchdog fires first.
+  const a = computer(relay, undefined, { requestTimeoutMs: 300, stallMs: 50 });
+  a.store.replaceGrants([grant("p_app", s, [writer])]);
+  relay.hangNext = 1;
+  assert.deepEqual(await a.store.board("p_app")?.sync(), { online: false, pending: 0 });
+  const saved = ok(await tool(a.store, writer, { action: "create", title: "After the stall", status: "doing" }));
+  assert.equal(saved.message, "Saved to the board.");
+  assert.equal(relay.puts, 1);
 });
 
 test("relay refusals reach the agent as tool errors and nothing is queued", async () => {

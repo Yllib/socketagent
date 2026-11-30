@@ -69,7 +69,20 @@ interface LocalMember {
 
 const PROJECT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const RETRY_MS = 60_000;
+/**
+ * How long a queued board operation may go without starting or finishing a
+ * relay request before the queue gives up on it. Each request has its own
+ * 8 s deadline, so only an await that can never settle reaches this.
+ */
+const STALL_MS = 30_000;
 const MAX_CONFLICT_RETRIES = 4;
+
+/** A board operation went [STALL_MS] without relay progress and was abandoned. */
+class BoardStalledError extends Error {
+  constructor(step: string, ms: number) {
+    super(`The board stopped responding while ${step} (${Math.round(ms / 1000)} s)`);
+  }
+}
 
 const grantsFileSchema = z.object({
   v: z.literal(1),
@@ -175,6 +188,8 @@ export class BoardReplica {
   private refusal: string | null = null;
   private online = true;
   private gone = false;
+  /** What the running operation is doing, and since when, for the stall log. */
+  private step = { label: "idle", since: 0 };
 
   constructor(
     readonly projectId: string,
@@ -184,6 +199,7 @@ export class BoardReplica {
     private readonly dir: string,
     private readonly relay: ProjectBoardRelay | null,
     private readonly onGone: () => void,
+    private readonly stallMs = STALL_MS,
   ) {
     const cache = readJson(this.cacheFile, cacheFileSchema);
     // A cache from an earlier secret belongs to a rotated board; its records
@@ -210,7 +226,8 @@ export class BoardReplica {
       // Nobody waits on a change dropped by a background flush; it was logged.
       this.failures.clear();
     }).then(() => this.state(), (error: unknown) => {
-      if (!(error instanceof BoardGoneError)) console.warn(`[ProjectBoards] ${this.projectId}: sync failed: ${errorMessage(error)}`);
+      // A stall was logged when it happened.
+      if (!(error instanceof BoardGoneError || error instanceof BoardStalledError)) console.warn(`[ProjectBoards] ${this.projectId}: sync failed: ${errorMessage(error)}`);
       return this.state();
     });
   }
@@ -263,12 +280,22 @@ export class BoardReplica {
         return { ok: false, error: `${this.refusal}. Nothing was saved; try again in a minute.` };
       }
       return outcome;
-    }).catch((error: unknown): BoardWriteOutcome => ({
-      ok: false,
-      error: error instanceof BoardGoneError
-        ? "This board was turned off or replaced in the app, so it is no longer available on this computer."
-        : errorMessage(error),
-    }));
+    }).catch((error: unknown): BoardWriteOutcome => {
+      if (error instanceof BoardStalledError) {
+        // The change may have reached the outbox before the stall. If so the
+        // next sync sends it; otherwise nothing was saved.
+        const queued = this.outbox.some((entry) => entry.change === change);
+        return queued
+          ? { ok: true, pending: true, value: this.view().get(recordId) ?? {} }
+          : { ok: false, error: `${error.message}. Nothing was saved; try again.` };
+      }
+      return {
+        ok: false,
+        error: error instanceof BoardGoneError
+          ? "This board was turned off or replaced in the app, so it is no longer available on this computer."
+          : errorMessage(error),
+      };
+    });
   }
 
   /**
@@ -338,6 +365,7 @@ export class BoardReplica {
   private async claimIntakeLocked(relay: ProjectBoardRelay, recordId: string, itemId: string, error?: string): Promise<boolean> {
     const claim = { v: 1, id: itemId, handled: true, at: Date.now(), ...(error ? { error: error.slice(0, 1000) } : {}) };
     try {
+      this.at(`claiming intake item ${itemId}`);
       await relay.put(recordId, 1, sealBoardRecord(this.boardKey, JSON.stringify(claim)));
     } catch (failure: unknown) {
       if (failure instanceof BoardGoneError) throw failure;
@@ -345,8 +373,7 @@ export class BoardReplica {
         console.warn(`[ProjectBoards] ${this.projectId}: could not mark intake item ${itemId} handled: ${failure.message}`);
       } else if (!(failure instanceof BoardConflictError)) {
         // A 409 means another computer handled it. Anything else waits for the next sync.
-        this.online = false;
-        this.refusal = failure instanceof BoardUnavailableError ? `The relay is not taking board writes now: ${failure.message}` : null;
+        this.goOffline(failure, `claiming intake item ${itemId}`, "writes");
         return false;
       }
     }
@@ -362,10 +389,14 @@ export class BoardReplica {
     this.retryTimer = null;
   }
 
+  /**
+   * Runs [work] after every earlier operation. An operation that stalls is
+   * abandoned after [stallMs] so later ones still run; see [watch].
+   */
   private serialize<T>(work: () => Promise<T>): Promise<T> {
     const run = this.queue.then(() => {
       if (this.gone) throw new BoardGoneError();
-      return work();
+      return this.watch(work);
     });
     this.queue = run.catch(() => undefined);
     return run.catch((error: unknown) => {
@@ -377,16 +408,68 @@ export class BoardReplica {
     });
   }
 
+  /**
+   * Runs [work], failing with BoardStalledError once no relay request has
+   * started or finished for [stallMs]. The abandoned work is not cancelled;
+   * every await in it is a relay request with its own deadline, so this is a
+   * backstop for one that never settles.
+   */
+  private async watch<T>(work: () => Promise<T>): Promise<T> {
+    this.at("starting");
+    let timer: NodeJS.Timeout | undefined;
+    const stalled = new Promise<never>((_, reject) => {
+      const check = (): void => {
+        const quiet = Date.now() - this.step.since;
+        if (quiet < this.stallMs) {
+          timer = setTimeout(check, this.stallMs - quiet);
+          return;
+        }
+        const error = new BoardStalledError(this.step.label, quiet);
+        console.warn(`[ProjectBoards] ${this.projectId}: ${error.message}; moving on to the next board operation`);
+        this.online = false;
+        reject(error);
+      };
+      timer = setTimeout(check, this.stallMs);
+    });
+    try {
+      return await Promise.race([work(), stalled]);
+    } finally {
+      clearTimeout(timer);
+      this.at("idle");
+    }
+  }
+
+  /** Notes the step the running operation is on. Each call counts as progress for [watch]. */
+  private at(label: string): void {
+    this.step = { label, since: Date.now() };
+  }
+
+  /** A relay request failed for a reason other than 410 or a refusal of the change itself. */
+  private goOffline(error: unknown, step: string, kind: "requests" | "writes"): void {
+    if (this.online) console.warn(`[ProjectBoards] ${this.projectId}: relay unreachable while ${step}: ${errorMessage(error)}`);
+    this.online = false;
+    this.refusal = error instanceof BoardUnavailableError ? `The relay is not taking board ${kind} now: ${error.message}` : null;
+  }
+
+  /** A relay request succeeded. */
+  private goOnline(): void {
+    if (!this.online) console.log(`[ProjectBoards] ${this.projectId}: relay reachable again`);
+    this.online = true;
+    this.refusal = null;
+  }
+
   /** Best effort: an unreachable relay leaves the cache as it was. */
   private async pullLocked(): Promise<void> {
     if (!this.relay) return;
     try {
+      this.at("pulling records");
       let list = await this.relay.list(this.seq);
       if (list.seq < this.seq) {
         // The relay's counter went backwards, so its copy was replaced. Start over.
         this.seq = 0;
         this.records.clear();
         this.intake.clear();
+        this.at("pulling every record");
         list = await this.relay.list(0);
       }
       for (const record of list.records) {
@@ -403,14 +486,12 @@ export class BoardReplica {
         else console.warn(`[ProjectBoards] ${this.projectId}: could not open record ${record.id}`);
       }
       this.seq = Math.max(this.seq, list.seq);
-      this.online = true;
-      this.refusal = null;
+      this.goOnline();
       this.saveCache();
     } catch (error: unknown) {
       if (error instanceof BoardGoneError) throw error;
       // Any other failure, a refusal or an unreadable answer included, leaves the cache as it was.
-      this.online = false;
-      this.refusal = error instanceof BoardUnavailableError ? `The relay is not taking board requests now: ${error.message}` : null;
+      this.goOffline(error, "pulling records", "requests");
       this.scheduleRetry();
     }
   }
@@ -485,10 +566,10 @@ export class BoardReplica {
       return "done";
     }
     try {
+      this.at(`sending ${recordId}`);
       const saved = await relay.put(recordId, base?.version ?? 0, sealBoardRecord(this.boardKey, plaintext));
       this.records.set(recordId, { version: saved.version, value });
-      this.online = true;
-      this.refusal = null;
+      this.goOnline();
       this.drop(applied);
       this.saveCache();
       return "done";
@@ -499,8 +580,7 @@ export class BoardReplica {
         this.drop(applied, error.message);
         return "done";
       }
-      this.online = false;
-      this.refusal = error instanceof BoardUnavailableError ? `The relay is not taking board writes now: ${error.message}` : null;
+      this.goOffline(error, `sending ${recordId}`, "writes");
       return "offline";
     }
   }
@@ -553,6 +633,9 @@ export interface ProjectBoardStoreOptions {
   dataDir: string;
   relayUrl: string | undefined;
   fetch?: BoardFetch;
+  /** Shorter deadlines for tests: one relay request, and a stalled operation. */
+  requestTimeoutMs?: number;
+  stallMs?: number;
 }
 
 /** Every board granted to this computer, keyed by project. */
@@ -689,9 +772,9 @@ export class ProjectBoardStore {
     const secret = grant ? decodeBoardSecret(grant.secret) : null;
     if (!grant || !secret || !this.relayBase) return null;
     const keys = deriveBoardKeys(secret);
-    const relay = new ProjectBoardRelay(this.relayBase, keys, this.options.fetch);
+    const relay = new ProjectBoardRelay(this.relayBase, keys, this.options.fetch, this.options.requestTimeoutMs);
     const replica = new BoardReplica(projectId, grant.secret, keys,
-      path.join(this.boardsDir, projectId), relay, () => this.dropBoard(projectId));
+      path.join(this.boardsDir, projectId), relay, () => this.dropBoard(projectId), this.options.stallMs);
     this.replicas.set(projectId, replica);
     return replica;
   }

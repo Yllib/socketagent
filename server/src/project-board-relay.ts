@@ -41,7 +41,8 @@ export type BoardFetch = (url: string, init: {
   signal?: AbortSignal;
 }) => Promise<{ status: number; text(): Promise<string> }>;
 
-const REQUEST_TIMEOUT_MS = 8_000;
+/** How long one relay request may take, the answer's body included. */
+export const REQUEST_TIMEOUT_MS = 8_000;
 
 /**
  * The relay's HTTP base for a RELAY_URL such as wss://relay.example. Null when
@@ -70,6 +71,7 @@ export class ProjectBoardRelay {
     private readonly base: string,
     private readonly keys: BoardKeys,
     private readonly fetchImpl: BoardFetch = fetch,
+    private readonly timeoutMs = REQUEST_TIMEOUT_MS,
   ) {}
 
   /** Records written after [since], and the board's latest seq. */
@@ -87,33 +89,54 @@ export class ProjectBoardRelay {
     const bytes = new Uint8Array(Buffer.from(body, "utf8"));
     const headers = signBoardRequest(this.keys, method, path, Date.now() + this.clockOffset, bytes);
     if (body) headers["Content-Type"] = "application/json";
-    const response = await this.fetchImpl(`${this.base}${path}${query}`, {
-      method,
-      headers,
-      ...(body ? { body } : {}),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    const text = await response.text();
+    const { status, text } = await this.exchange(`${this.base}${path}${query}`, { method, headers, ...(body ? { body } : {}) });
     let parsed: unknown = null;
     try {
       parsed = text ? JSON.parse(text) : null;
     } catch {
       parsed = null;
     }
-    if (response.status === 200) return parsed;
+    if (status === 200) return parsed;
     const failure = errorSchema.safeParse(parsed);
     const error = failure.success ? failure.data : null;
-    if (response.status === 401 && error?.error === "stale_time" && error.serverTime !== undefined && !retried) {
+    if (status === 401 && error?.error === "stale_time" && error.serverTime !== undefined && !retried) {
       this.clockOffset = error.serverTime - Date.now();
       return this.request(method, path, query, body, true);
     }
-    if (response.status === 410) throw new BoardGoneError();
-    if (response.status === 409 && error?.error === "conflict") throw new BoardConflictError(error.version ?? 0);
-    const answer = `the relay answered ${response.status}${error ? ` (${error.error})` : ""}`;
-    if (response.status === 413) throw new BoardRejectedError("The relay refused the record as too large");
-    if (response.status === 409 && error?.error === "full") throw new BoardRejectedError("The board is full (5,000 records)");
-    if (response.status === 400) throw new BoardRejectedError(`The relay refused the request: ${answer}`);
-    if (response.status === 429 || response.status === 503) throw new BoardUnavailableError(answer);
+    if (status === 410) throw new BoardGoneError();
+    if (status === 409 && error?.error === "conflict") throw new BoardConflictError(error.version ?? 0);
+    const answer = `the relay answered ${status}${error ? ` (${error.error})` : ""}`;
+    if (status === 413) throw new BoardRejectedError("The relay refused the record as too large");
+    if (status === 409 && error?.error === "full") throw new BoardRejectedError("The board is full (5,000 records)");
+    if (status === 400) throw new BoardRejectedError(`The relay refused the request: ${answer}`);
+    if (status === 429 || status === 503) throw new BoardUnavailableError(answer);
     throw new Error(answer);
+  }
+
+  /**
+   * Sends one request and reads its body, failing after [timeoutMs]. The
+   * deadline is our own timer, raced against the request, so it fires even if
+   * fetch drops the abort. On 2026-11-30 one startup sync awaited a fetch that
+   * never settled, and every later board call on that computer queued behind it.
+   */
+  private async exchange(url: string, init: Omit<Parameters<BoardFetch>[1], "signal">): Promise<{ status: number; text: string }> {
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error(`the relay did not answer within ${Math.round(this.timeoutMs / 1000)} s`);
+        controller.abort(error);
+        reject(error);
+      }, this.timeoutMs);
+    });
+    const attempt = (async () => {
+      const response = await this.fetchImpl(url, { ...init, signal: controller.signal });
+      return { status: response.status, text: await response.text() };
+    })();
+    try {
+      return await Promise.race([attempt, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }

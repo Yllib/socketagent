@@ -4,15 +4,16 @@ import { errorMessage } from "./value-guards";
 import type { McpTextResult } from "./app-tool-handlers";
 
 export const COMPUTERS_TOOL_DESCRIPTION =
-  "Act on the user's other computers that are linked to this one through SocketAgent. list shows linked computers with online state and what each allows, plus known computers that are not linked yet. run executes a shell command on a computer and returns its output. sessions, transcript and search read that computer's SocketAgent sessions. When you act on a known computer that is not linked, or whose link lacks the access the action needs, the user sees a card in this chat showing that action and the call waits for the answer. The user may allow that action alone, link until the end of the day, or link until removed. request_access asks for a link without a specific action. The target computer enforces access and may ask the user to approve each action; that card also appears here and the call waits for it. To run a full agent on another computer, use AgentSession with the computer argument.";
+  "Act on SocketAgent sessions and on the user's other computers that are linked to this one. list shows linked computers with online state and what each allows, plus known computers that are not linked yet. run executes a shell command on a computer and returns its output. sessions, transcript and search read a computer's SocketAgent sessions. message sends text to an existing session, running or idle: a running one gets it at its next safe point, an idle one resumes with it, and the text names this chat as the sender so the agent does not take it for the user. Leave computer out of sessions, transcript, search and message to act on this computer's sessions. When you act on a known computer that is not linked, or whose link lacks the access the action needs, the user sees a card in this chat showing that action and the call waits for the answer. The user may allow that action alone, link until the end of the day, or link until removed. request_access asks for a link without a specific action. The target computer enforces access and may ask the user to approve each action; that card also appears here and the call waits for it. To run a full agent on another computer, use AgentSession with the computer argument.";
 
 export const COMPUTERS_TOOL_INPUT = {
-  action: z.enum(["list", "run", "sessions", "transcript", "search", "request_access"]).describe("list linked computers; run a command; list sessions; read a transcript; search transcripts; or ask the user to link a computer"),
-  computer: z.string().optional().describe("Linked computer name (case-insensitive) or its public key. Required for every action except list."),
+  action: z.enum(["list", "run", "sessions", "transcript", "search", "message", "request_access"]).describe("list linked computers; run a command; list sessions; read a transcript; search transcripts; message an existing session; or ask the user to link a computer"),
+  computer: z.string().optional().describe("Linked computer name (case-insensitive) or its public key. Required for run and request_access. Leave it out of sessions, transcript, search and message for this computer."),
   command: z.string().optional().describe("For run: the shell command. The computer's login shell runs it."),
   cwd: z.string().optional().describe("For run: working directory on that computer. Defaults to its home directory."),
   timeout_seconds: z.number().int().min(1).max(600).optional().describe("For run: seconds before the whole process tree is killed. Default 120."),
-  session_id: z.string().optional().describe("For transcript: the session on that computer"),
+  session_id: z.string().optional().describe("For transcript and message: a session ID from sessions"),
+  prompt: z.string().max(100_000).optional().describe("For message: the text to send that session's agent"),
   after_seq: z.number().int().nonnegative().optional().describe("For transcript: return entries after this sequence"),
   limit: z.number().int().min(1).max(50).optional().describe("For sessions, transcript and search: maximum entries"),
   query: z.string().optional().describe("For search: words to find in that computer's transcripts"),
@@ -21,12 +22,13 @@ export const COMPUTERS_TOOL_INPUT = {
 };
 
 export interface ComputersToolArgs {
-  action: "list" | "run" | "sessions" | "transcript" | "search" | "request_access";
+  action: "list" | "run" | "sessions" | "transcript" | "search" | "message" | "request_access";
   computer?: string;
   command?: string;
   cwd?: string;
   timeout_seconds?: number;
   session_id?: string;
+  prompt?: string;
   after_seq?: number;
   limit?: number;
   query?: string;
@@ -44,6 +46,71 @@ export interface ComputersToolListEntry {
   confirm?: ComputerConfirm;
   platform?: string;
   shell?: string;
+}
+
+export const sessionMessageResultSchema = z.object({ sessionId: z.string(), delivery: z.enum(["queued", "started"]) });
+export type SessionMessageResult = z.infer<typeof sessionMessageResultSchema>;
+
+const LOCAL_SESSIONS_ACTIONS = ["sessions", "transcript", "search", "message"] as const;
+type LocalSessionsAction = (typeof LOCAL_SESSIONS_ACTIONS)[number];
+
+/** Actions that act on this computer's sessions when computer is left out. */
+export function isLocalSessionsAction(action: ComputersToolArgs["action"]): action is LocalSessionsAction {
+  return LOCAL_SESSIONS_ACTIONS.some((candidate) => candidate === action);
+}
+
+/** This computer's sessions, as index.ts reaches them. */
+export interface LocalSessionsHost {
+  /** The calling chat, named as the sender of a message. */
+  sessionId: string;
+  title?: string;
+  listSessions(limit: number): unknown[];
+  readTranscript(sessionId: string, afterSeq: number | undefined, limit: number | undefined): unknown;
+  searchTranscripts(query: string, limit: number): Promise<unknown[]>;
+  messageSession(sessionId: string, prompt: string, from: string): Promise<SessionMessageResult>;
+}
+
+/** sessions, transcript, search and message on this computer's sessions. */
+export async function localSessionsAction(
+  args: ComputersToolArgs & { action: LocalSessionsAction },
+  host: LocalSessionsHost,
+): Promise<unknown> {
+  switch (args.action) {
+    case "sessions":
+      return { sessions: host.listSessions(Math.min(200, args.limit ?? 30)) };
+    case "transcript":
+      if (!args.session_id) throw new Error("transcript requires session_id");
+      return host.readTranscript(args.session_id, args.after_seq, args.limit);
+    case "search": {
+      const query = args.query?.trim();
+      if (!query) throw new Error("search requires query");
+      return { hits: await host.searchTranscripts(query, args.limit ?? 20) };
+    }
+    case "message": {
+      const { target, prompt } = messageArgs(args);
+      if (target === host.sessionId) throw new Error("That is this chat's own session");
+      const title = host.title?.trim();
+      const from = `the agent in ${title ? `"${title}" ` : ""}(session ${host.sessionId}) on this computer`;
+      const reply = `\n\nTo answer, use Computers action=message session_id=${host.sessionId}.`;
+      return messageSentText(await host.messageSession(target, prompt + reply, from));
+    }
+  }
+}
+
+export function messageArgs(args: ComputersToolArgs): { target: string; prompt: string } {
+  const target = args.session_id?.trim();
+  const prompt = args.prompt?.trim();
+  if (!target) throw new Error("message requires session_id. Use Computers action=sessions to find it.");
+  if (!prompt) throw new Error("message requires prompt");
+  return { target, prompt };
+}
+
+/** What the agent hears back once a session took a message. */
+export function messageSentText(sent: SessionMessageResult, computer?: string): string {
+  const where = computer ? ` on ${computer}` : "";
+  return sent.delivery === "queued"
+    ? `Queued for session ${sent.sessionId}${where}. Its running turn reads it at the next safe point.`
+    : `Session ${sent.sessionId}${where} was idle and started a new turn with the message.`;
 }
 
 /** Index.ts supplies this; it owns the links, the cards and the session. */

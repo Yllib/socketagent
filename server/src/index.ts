@@ -96,12 +96,15 @@ import { DeviceAuthGate, inheritedVouchedBy, recordApprovedDevice } from "./devi
 import { constantTimeEqual } from "./secret-compare";
 import {
   ComputerLinkPeerApi, accessFor, approvalSummary, oneTimeDigest,
-  type PeerAction, type PeerEvent, type PeerResponse, type RemoteSupervisor,
+  type PeerAction, type PeerEvent, type PeerResponse, type PeerSessionSummary, type PeerTranscriptHit, type RemoteSupervisor,
 } from "./computer-link-peer";
 import { peerShellName, runPeerCommand } from "./peer-command";
 import { ComputerLinkManager, ComputerLinkStore, type ComputerLinkRecord, type LinkConnection } from "./computer-links";
 import { ComputerAccessRequests } from "./computer-access-requests";
-import type { ComputersToolArgs, ComputersToolListEntry } from "./computers-tool";
+import {
+  isLocalSessionsAction, localSessionsAction, messageArgs, messageSentText, sessionMessageResultSchema,
+  type ComputersToolArgs, type ComputersToolListEntry,
+} from "./computers-tool";
 import { parseStoredData } from "./stored-data";
 import { rotateAuthTokenInEnv, writeEnvValue } from "./env-file";
 import { PairingResetGate, answerPairingResetRequest } from "./pairing-reset-request";
@@ -3361,6 +3364,37 @@ async function messageExistingSession(sessionId: string, prompt: string, from: s
   return { sessionId, delivery: "started" };
 }
 
+/** This computer's sessions, newest first, for a linked computer or the Computers tool. */
+function listLocalSessions(limit: number): PeerSessionSummary[] {
+  return listStoredSessions()
+    .sort((left, right) => right.lastActive.localeCompare(left.lastActive))
+    .slice(0, limit)
+    .map((info) => ({
+      id: info.id,
+      title: info.title,
+      backend: info.backend || "claude",
+      cwd: info.cwd,
+      updatedAt: info.lastActive,
+      running: hasBusyLiveSession(info.id),
+    }));
+}
+
+function readLocalTranscript(sessionId: string, afterSeq: number | undefined, limit: number | undefined): DelegatedAgentTail {
+  if (!getSession(sessionId)) throw new Error(`No session ${sessionId} on this computer`);
+  return transcriptTail(sessionId, hasBusyLiveSession(sessionId) ? "running" : "completed", afterSeq, limit);
+}
+
+async function searchLocalTranscripts(query: string, limit: number): Promise<PeerTranscriptHit[]> {
+  return (await rememberSearchAllHistory({ query, limit })).map((hit) => ({
+    sessionId: hit.sessionId,
+    sessionSeq: hit.sessionSeq,
+    role: hit.role,
+    ...(hit.timestamp ? { timestamp: hit.timestamp } : {}),
+    preview: hit.preview,
+    title: hit.title,
+  }));
+}
+
 // ── Computer links: this computer as a target ──
 
 function remoteSupervisorSessionId(remote: RemoteSupervisor): string {
@@ -3411,29 +3445,9 @@ function retryRemoteAgentReports(publicKey: string): void {
 const computerLinkPeerApi = new ComputerLinkPeerApi(deviceRegistry, loadServerKeyPair(), {
   serverName: () => os.hostname(),
   backends: () => detectAvailableBackends(),
-  listSessions: (limit) => listStoredSessions()
-    .sort((left, right) => right.lastActive.localeCompare(left.lastActive))
-    .slice(0, limit)
-    .map((info) => ({
-      id: info.id,
-      title: info.title,
-      backend: info.backend || "claude",
-      cwd: info.cwd,
-      updatedAt: info.lastActive,
-      running: hasBusyLiveSession(info.id),
-    })),
-  readTranscript: (sessionId, afterSeq, limit) => {
-    if (!getSession(sessionId)) throw new Error(`No session ${sessionId} on this computer`);
-    return transcriptTail(sessionId, hasBusyLiveSession(sessionId) ? "running" : "completed", afterSeq, limit);
-  },
-  searchTranscripts: async (query, limit) => (await rememberSearchAllHistory({ query, limit })).map((hit) => ({
-    sessionId: hit.sessionId,
-    sessionSeq: hit.sessionSeq,
-    role: hit.role,
-    ...(hit.timestamp ? { timestamp: hit.timestamp } : {}),
-    preview: hit.preview,
-    title: hit.title,
-  })),
+  listSessions: listLocalSessions,
+  readTranscript: readLocalTranscript,
+  searchTranscripts: searchLocalTranscripts,
   runCommand: (request) => runPeerCommand(request),
   messageSession: (sessionId, prompt, from) => messageExistingSession(sessionId, prompt, from),
   agent: (args, remote) => {
@@ -4079,9 +4093,23 @@ function listComputersForAgent(): ComputersToolListEntry[] {
   ];
 }
 
-/** The Computers tool. Every action except list talks to one linked computer. */
+/**
+ * The Computers tool. run and request_access talk to one linked computer.
+ * sessions, transcript, search and message do too when computer is given,
+ * and act on this computer's sessions when it is left out.
+ */
 async function manageComputers(session: Session, args: ComputersToolArgs, signal?: AbortSignal): Promise<unknown> {
   const sessionId = session.getSessionId()?.trim() || delegationSupervisorForSession(session);
+  if (!args.computer?.trim() && isLocalSessionsAction(args.action)) {
+    return localSessionsAction({ ...args, action: args.action }, {
+      sessionId,
+      title: getSession(sessionId)?.title,
+      listSessions: listLocalSessions,
+      readTranscript: readLocalTranscript,
+      searchTranscripts: searchLocalTranscripts,
+      messageSession: messageExistingSession,
+    });
+  }
   switch (args.action) {
     case "list":
       return { computers: listComputersForAgent() };
@@ -4109,6 +4137,11 @@ async function manageComputers(session: Session, args: ComputersToolArgs, signal
       const query = args.query?.trim();
       if (!query) throw new Error("search requires query");
       return (await callComputer(sessionId, args.computer, "transcript_search", { query, ...(args.limit ? { limit: args.limit } : {}) }, signal)).result;
+    }
+    case "message": {
+      const { target, prompt } = messageArgs(args);
+      const { result, link } = await callComputer(sessionId, args.computer, "session_message", { sessionId: target, prompt }, signal);
+      return messageSentText(sessionMessageResultSchema.parse(result), link.name);
     }
     case "request_access": {
       if (!sessionId) throw new Error("This session has no ID yet; try again after the first reply.");

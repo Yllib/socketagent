@@ -772,9 +772,17 @@ For kind `link`, the app sets up the link (below) first and then answers
   - `list`: linked computers with online state, access and confirm, plus known
     computers that aren't linked
   - `run {computer, command, cwd?, timeout_seconds?}`
-  - `sessions {computer, limit?}`
-  - `transcript {computer, session_id, after_seq?, limit?}`
-  - `search {computer, query}`
+  - `sessions {computer?, limit?}`
+  - `transcript {computer?, session_id, after_seq?, limit?}`
+  - `search {computer?, query}`
+  - `message {computer?, session_id, prompt}`: the `session_message` action.
+    A running session gets the prompt at its next safe point and an idle one
+    starts a turn with it. The prompt names the sender so the agent does not
+    take it for the user. The answer says whether it was queued or started.
+  - Without `computer`, sessions, transcript, search and message act on this
+    computer's own sessions. A local message names the sending chat and its
+    session ID, so the recipient can answer the same way. AgentSession still
+    manages only the children a chat started.
   - `request_access {computer, access, reason}`: posts a `computer_access_request`
     card of kind `link` in the chat. When the user allows it, the app
     creates the link.

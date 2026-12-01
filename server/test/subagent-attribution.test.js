@@ -1454,6 +1454,48 @@ test("Codex immediate goal continuation preserves one running lifecycle", async 
   assert.equal(sent.filter((message) => message.type === "result").length, 1);
 });
 
+test("a Codex steer closes the reply it cut off, saved ahead of the steer, and ignores its late events", async () => {
+  /** @type {import("#server/protocol").ServerMessage[]} */
+  const sent = [];
+  const rootId = `test-steer-cut-off-${crypto.randomUUID()}`;
+  const session = new CodexSession(testSocket(sent), process.cwd(), []);
+  session.sessionId = rootId;
+  session.threadId = rootId;
+  session._isRunning = true;
+  session.activeAppServerTurnId = "turn-1";
+  session.appServerInitialized = true;
+  session.appServer = { async steerTurn() { return { turnId: "turn-1" }; } };
+  /** @param {string} itemId @param {string} text */
+  const delta = (itemId, text) => session.handleAppServerNotification("item/agentMessage/delta", { threadId: rootId, itemId, delta: text });
+
+  try {
+    // Codex 0.172.0 drops a reply it is streaming when it accepts a steer and never sends item/completed for it.
+    delta("msg-cut", "Here is the long answer, part one");
+    session.handleAppServerNotification("item/reasoning/textDelta", { threadId: rootId, itemId: "rs-cut", delta: "thinking about it" });
+    await session.injectMessage("Stop, do this instead", "next", "steer-1");
+
+    const final = sent.find((message) => message.type === "text" && message.streamId === "msg-cut" && message.finalSnapshot === true);
+    assert.equal(final?.content, "Here is the long answer, part one");
+    assert.ok(sent.some((message) => message.type === "thinking" && message.streamId === "rs-cut" && message.finalSnapshot === true));
+    assert.equal(session.getDelegatedLiveActivity().assistant_text, undefined, "nothing stays live");
+
+    delta("msg-cut", ", part two");
+    session.handleAppServerNotification("item/completed", { threadId: rootId, item: { id: "msg-cut", type: "agentMessage", text: "late" } });
+    delta("msg-next", "Doing it now");
+    session.handleAppServerNotification("item/completed", { threadId: rootId, item: { id: "msg-next", type: "agentMessage", text: "Doing it now" } });
+
+    const history = getHistory(rootId).filter((entry) => entry.role === "user" || (entry.role === "assistant" && !entry.thinking));
+    assert.deepEqual(history.map((entry) => [entry.role, entry.content]), [
+      ["assistant", "Here is the long answer, part one"],
+      ["user", "Stop, do this instead"],
+      ["assistant", "Doing it now"],
+    ]);
+  } finally {
+    session.appServer = null;
+    deleteSessionArtifacts(rootId);
+  }
+});
+
 test("Codex injection retries immediately with the authoritative active turn id", async () => {
   /** @type {import("#server/protocol").ServerMessage[]} */
   const sent = [];

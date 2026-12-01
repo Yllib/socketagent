@@ -793,6 +793,12 @@ export class CodexSession {
   private appServerFileChangeDiff = new Map<string, string>();
   private appServerFileChangePaths = new Map<string, string[]>();
   private appServerSeenUserMessageItems = new Set<string>();
+  /**
+   * Root reply and reasoning items a steer cut off. Codex drops a reply it was
+   * streaming when a steer arrives and never completes it, so these were
+   * closed here; later events for them are ignored.
+   */
+  private appServerCutOffItems = new Set<string>();
   private appServerStreamParents = new Map<string, string>();
   private appServerAgentPhases = new Map<string, MessagePhase>();
   private codexSubagents = new Map<string, CodexSubagentState>();
@@ -3187,6 +3193,7 @@ export class CodexSession {
       : prompt;
     this.appServerAgentText.clear();
     this.appServerReasoningText.clear();
+    this.appServerCutOffItems.clear();
     this.appServerStreamParents.clear();
     this.appServerReasoningParents.clear();
     this.appServerReasoningStartedAt.clear();
@@ -4279,8 +4286,60 @@ export class CodexSession {
     const idx = this._pendingAppServerSteers.indexOf(pending);
     if (idx < 0) return;
     this._pendingAppServerSteers.splice(idx, 1);
+    this.closeStreamsCutOffBySteer();
     this.persistAcceptedInjectedPrompt(pending);
     pending.resolve();
+  }
+
+  /**
+   * Codex drops the reply and reasoning it was streaming when it accepts a
+   * steer, and sends no item/completed for them. Without this they stay live
+   * at the bottom of the chat until the run ends, unsaved, and the user's
+   * steer and the work after it appear around them. Each open root stream is
+   * saved as the user saw it, ahead of the steer. Subagent streams belong to
+   * other threads and carry on.
+   */
+  private closeStreamsCutOffBySteer(): void {
+    const sid = this.sessionId;
+    if (!sid) return;
+    for (const [itemId, text] of [...this.appServerAgentText]) {
+      if (this.appServerStreamParents.has(itemId)) continue;
+      this.appServerCutOffItems.add(itemId);
+      this.appServerAgentText.delete(itemId);
+      const messagePhase = this.appServerAgentPhases.get(itemId);
+      this.appServerAgentPhases.delete(itemId);
+      if (!text) continue;
+      this.send({
+        type: "text",
+        content: text,
+        sessionId: sid,
+        streamId: itemId,
+        snapshot: true,
+        finalSnapshot: true,
+        ...(messagePhase ? { messagePhase } : {}),
+      });
+      appendHistory(sid, { role: "assistant", content: text, streamId: itemId, ...(messagePhase ? { messagePhase } : {}), timestamp: now() });
+    }
+    for (const [itemId, text] of [...this.appServerReasoningText]) {
+      if (this.appServerReasoningParents.has(itemId)) continue;
+      this.appServerCutOffItems.add(itemId);
+      this.appServerReasoningText.delete(itemId);
+      const startedAtMs = this.appServerReasoningStartedAt.get(itemId) || Date.now();
+      this.appServerReasoningStartedAt.delete(itemId);
+      const thinkingDurationMs = Math.max(1, Date.now() - startedAtMs);
+      const timestamp = new Date(startedAtMs).toISOString();
+      this.send({
+        type: "thinking",
+        content: text,
+        sessionId: sid,
+        streamId: itemId,
+        snapshot: true,
+        finalSnapshot: true,
+        thinkingDurationMs,
+        timestamp,
+      });
+      appendHistory(sid, { role: "assistant", content: text, thinking: true, streamId: itemId, thinkingDurationMs, timestamp });
+    }
   }
 
   private persistAcceptedInjectedPrompt(prompt: { text: string; uuid: string; messageId?: string }): void {
@@ -4939,6 +4998,7 @@ export class CodexSession {
         const sid = this.sessionId;
         if (!sid) return;
         const itemId = String(p?.itemId || item.id || "agent");
+        if (this.appServerCutOffItems.has(itemId)) return;
         const delta = String(p?.delta ?? "");
         const accumulated = (this.appServerAgentText.get(itemId) || "") + delta;
         this.appServerAgentText.set(itemId, accumulated);
@@ -4963,6 +5023,7 @@ export class CodexSession {
       case "item/reasoning/textDelta": {
         const sid = this.sessionId;
         const itemId = String(p.itemId || item.id || "reasoning");
+        if (this.appServerCutOffItems.has(itemId)) return;
         const delta = String(p?.delta ?? "");
         if (!this.appServerReasoningStartedAt.has(String(itemId))) {
           this.appServerReasoningStartedAt.set(String(itemId), Date.now());
@@ -5570,6 +5631,8 @@ export class CodexSession {
   private handleAppServerItem(method: "item/started" | "item/completed", item: unknown, event?: unknown): void {
     const sid = this.sessionId;
     if (!sid || !isCodexRecord(item) || typeof item.id !== "string" || !item.id || typeof item.type !== "string" || !item.type) return;
+    // A steer already closed this item with the text the user saw.
+    if (this.appServerCutOffItems.has(item.id)) return;
     const eventRecord = isCodexRecord(event) ? event : {};
     const parentToolUseId = this.parentToolUseIdForThread(eventRecord.threadId);
     const sendItem = (message: ServerMessage): void => {

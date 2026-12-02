@@ -209,10 +209,12 @@ interface BrowserWatch {
 interface ChromeInstance {
   profile: string;
   profileDir: string;
-  process: ChildProcess;
+  /** The process this server spawned. A Chrome adopted from an earlier server has none. */
+  process?: ChildProcess;
   /**
-   * The browser process when Chrome restarted itself to drop admin rights.
-   * The spawned process has exited by then, so this is the one to stop.
+   * The browser process when this server did not spawn it: Chrome restarted
+   * itself to drop admin rights, or an earlier server started it. This is
+   * the one to stop.
    */
   handoffPid?: number;
   /** Resolves once Chrome has quit. */
@@ -483,6 +485,12 @@ export function browserDataDir(browserExecutable = resolveBrowserBinary(), servi
 }
 
 const PROFILE_ACCOUNT_FILE = "socketagent-account.json";
+/**
+ * Where the running Chrome can be reached: its debugging port, then its
+ * browser connection path. Chrome writes DevToolsActivePort only when it picks
+ * the port itself, so the server records its own.
+ */
+const PROFILE_ENDPOINT_FILE = "SocketAgentDevToolsPort";
 
 function sameAccountProfile(left: string, right: string): boolean {
   const normalize = (value: string) => {
@@ -539,8 +547,29 @@ function restrictDirectory(target: string): void {
  */
 function forgetSavedWindows(profileDir: string): void {
   for (const folder of ["Sessions", "Sessions_Encrypted"]) {
-    fs.rmSync(path.join(profileDir, "Default", folder), { recursive: true, force: true });
+    try {
+      fs.rmSync(path.join(profileDir, "Default", folder), { recursive: true, force: true });
+    } catch (error) {
+      // Windows refuses while a Chrome has the profile open.
+      const code = isRecord(error) ? error.code : undefined;
+      if (code !== "EPERM" && code !== "EBUSY") throw error;
+      throw new Error(`Browser profile ${path.basename(profileDir)} is open in a Chrome this server cannot control. Close that Chrome, then open the profile again.`);
+    }
   }
+}
+
+/**
+ * The debugging endpoint recorded in [profileDir] when its Chrome started: the
+ * port, and the browser connection path, which is unique to that launch.
+ */
+function devToolsEndpoint(profileDir: string): { port: number; browserPath: string } | undefined {
+  let text: string;
+  try { text = fs.readFileSync(path.join(profileDir, PROFILE_ENDPOINT_FILE), "utf8"); }
+  catch { return undefined; }
+  const [portLine, browserPath] = text.split(/\r?\n/);
+  const port = Number(portLine);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535 || !browserPath?.startsWith("/devtools/browser/")) return undefined;
+  return { port, browserPath };
 }
 
 /** Chromium can leave control files and singleton links behind after a crash. */
@@ -1183,7 +1212,7 @@ const frameBoxSchema = z.object({ x: z.number(), y: z.number(), width: z.number(
 
 /** Files that only matter to the Chrome that made them, and caches it rebuilds. */
 const UNCOPIED_PROFILE_FILES = new Set([
-  "SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort", "lockfile",
+  "SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort", PROFILE_ENDPOINT_FILE, "lockfile",
   "Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
   "GrShaderCache", "GraphiteDawnCache", "ShaderCache", "Crashpad", "SocketAgent Uploads",
 ]);
@@ -1970,7 +1999,11 @@ export class BrowserSessionManager {
     return session;
   }
 
-  /** Start Chrome on [profile]. Its first window is returned for the caller to take. */
+  /**
+   * Start Chrome on [profile], or take over the one already running it, which
+   * a restarted server or a dropped connection leaves behind. Its first
+   * window is returned for the caller to take.
+   */
   private async launchChrome(profile: string): Promise<{ chrome: ChromeInstance; tab: WindowTab }> {
     const browserExecutable = resolveBrowserBinary();
     const root = browserDataDir(browserExecutable);
@@ -1978,9 +2011,11 @@ export class BrowserSessionManager {
     fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
     restrictDirectory(root);
     restrictDirectory(profileDir);
+    claimBrowserProfile(profileDir, serviceState.identity);
+    const running = await this.adoptChrome(profile, profileDir);
+    if (running) return { chrome: running, tab: await this.createWindowTab(running) };
     removeStaleBrowserControlFile(profileDir);
     forgetSavedWindows(profileDir);
-    claimBrowserProfile(profileDir, serviceState.identity);
     const display = await startVirtualDisplay(DISPLAY_WIDTH, DISPLAY_HEIGHT);
     const debuggingPort = await reserveLoopbackPort();
     const processHandle = spawn(browserExecutable, [
@@ -2025,6 +2060,10 @@ export class BrowserSessionManager {
       browserCdp = await CdpClient.connect(version.webSocketDebuggerUrl, () => {
         if (launched) void this.responds(launched);
       });
+      fs.writeFileSync(
+        path.join(profileDir, PROFILE_ENDPOINT_FILE),
+        `${debuggingPort}\n${new URL(version.webSocketDebuggerUrl).pathname}\n`,
+      );
       // Chrome started by an elevated server restarts itself without admin
       // rights, so the process we spawned is gone and only the connection
       // closing says when the real one quits.
@@ -2055,6 +2094,51 @@ export class BrowserSessionManager {
       browserCdp?.close();
       await stopChildProcess(processHandle);
       await stopChildProcess(display.process);
+      throw error;
+    }
+  }
+
+  /**
+   * Connect to the Chrome already running [profileDir], if one answers on the
+   * endpoint it wrote there. The browser path must match too: a stale file
+   * can name a port that another program now uses.
+   */
+  private async adoptChrome(profile: string, profileDir: string): Promise<ChromeInstance | undefined> {
+    const endpoint = devToolsEndpoint(profileDir);
+    if (!endpoint) return undefined;
+    let url: string;
+    try {
+      const response = await fetch(`http://127.0.0.1:${endpoint.port}/json/version`, { signal: AbortSignal.timeout(2_000) });
+      url = z.object({ webSocketDebuggerUrl: z.string() }).parse(await response.json()).webSocketDebuggerUrl;
+    } catch {
+      return undefined;
+    }
+    if (new URL(url).pathname !== endpoint.browserPath) return undefined;
+    let launched: ChromeInstance | undefined;
+    const browserCdp = await CdpClient.connect(url, () => {
+      if (launched) void this.responds(launched);
+    });
+    try {
+      const pid = await browserProcessId(browserCdp);
+      const chrome: ChromeInstance = {
+        profile,
+        profileDir,
+        ...(pid ? { handoffPid: pid } : {}),
+        exited: browserCdp.closed,
+        port: endpoint.port,
+        browserCdp,
+        browsers: new Set<RunningBrowserSession>(),
+        claimed: new Set<string>(),
+        creating: 0,
+        frozen: false,
+      };
+      launched = chrome;
+      void chrome.exited.then(() => this.forgetChrome(chrome));
+      await this.trackTargets(chrome);
+      this.chromes.set(profile, chrome);
+      return chrome;
+    } catch (error) {
+      browserCdp.close();
       throw error;
     }
   }

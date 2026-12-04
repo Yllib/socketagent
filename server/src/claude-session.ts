@@ -3459,7 +3459,10 @@ export class ClaudeSession {
       + ` ${text.slice(0, 80)}...`,
     );
 
-    const sessionId = this.sessionId || "";
+    // A resumed chat reports its ID only at init, a second or so into the
+    // run. A message injected before then still belongs to the resumed ID,
+    // and without a history entry its sender never gets prompt_received.
+    const sessionId = this.sessionId || this._resumeSessionId || "";
     // Stable caller IDs let durable external events reuse one
     // transcript/backend identity when delivery is replayed.
     const userMsgUuid = claudeMessageUuid(messageId || crypto.randomUUID());

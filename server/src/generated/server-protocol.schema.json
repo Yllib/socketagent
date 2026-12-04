@@ -3914,6 +3914,9 @@
         "message": {
           "type": "string"
         },
+        "retryable": {
+          "type": "boolean"
+        },
         "entryId": {
           "type": "string"
         },
@@ -4761,6 +4764,9 @@
         },
         "content": {
           "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
         },
         "modelNotice": {
           "$ref": "#/definitions/ModelNotice"

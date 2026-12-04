@@ -114,6 +114,7 @@ export async function diagnoseBackendConnection(
   backend: Backend,
   probe: ConnectionProbe = systemProbe,
   env: NodeJS.ProcessEnv = process.env,
+  host: string = providerHost(backend, env),
 ): Promise<ConnectionDiagnosis> {
   if (!probe.hasNetwork()) return { cause: "offline" };
   const proxy = proxyTarget(env);
@@ -126,7 +127,6 @@ export async function diagnoseBackendConnection(
       return { cause: "proxy", detail: proxy.variable };
     }
   }
-  const host = providerHost(backend, env);
   try {
     await withTimeout(probe.resolve(host));
   } catch {
@@ -149,19 +149,20 @@ export async function diagnoseBackendConnection(
 
 /**
  * The card text for a diagnosis other than "reachable". [retrying] says the
- * backend is still trying on its own, so the user has nothing to resend yet.
+ * backend is still trying on its own. [host] names the host that was
+ * checked when it is not the provider's API.
  */
 export function connectionFailureMessage(
   backend: Backend,
   diagnosis: ConnectionDiagnosis,
-  options: { retrying?: boolean; env?: NodeJS.ProcessEnv } = {},
+  options: { retrying?: boolean; env?: NodeJS.ProcessEnv; host?: string } = {},
 ): string {
   const name = backendName(backend);
   const provider = backend === "codex" ? "OpenAI" : backend === "gemini" ? "Google" : "Anthropic";
-  const host = providerHost(backend, options.env ?? process.env);
+  const host = options.host ?? providerHost(backend, options.env ?? process.env);
   const next = options.retrying
-    ? `${name} keeps retrying for a few minutes.`
-    : "Send your message again once it is fixed.";
+    ? `${name} keeps retrying for a few minutes, or tap Try again once it is fixed.`
+    : "Tap Try again once it is fixed.";
   const finding = {
     offline: "This computer is not connected to a network.",
     dns: `This computer can't look up ${host}, so its internet connection or DNS is down.`,
@@ -173,14 +174,15 @@ export function connectionFailureMessage(
   return `${name} can't reach ${provider}. ${finding} ${next}`;
 }
 
-const recentDiagnoses = new Map<Backend, { at: number; result: Promise<ConnectionDiagnosis> }>();
+const recentDiagnoses = new Map<string, { at: number; result: Promise<ConnectionDiagnosis> }>();
 
 /** One diagnosis shared by every session that fails in the same few seconds. */
-function sharedDiagnosis(backend: Backend): Promise<ConnectionDiagnosis> {
-  const recent = recentDiagnoses.get(backend);
+function sharedDiagnosis(backend: Backend, host?: string): Promise<ConnectionDiagnosis> {
+  const key = `${backend}\u0000${host ?? ""}`;
+  const recent = recentDiagnoses.get(key);
   if (recent && Date.now() - recent.at < DIAGNOSIS_CACHE_MS) return recent.result;
-  const result = diagnoseBackendConnection(backend);
-  recentDiagnoses.set(backend, { at: Date.now(), result });
+  const result = diagnoseBackendConnection(backend, undefined, undefined, host);
+  recentDiagnoses.set(key, { at: Date.now(), result });
   return result;
 }
 
@@ -195,7 +197,7 @@ export class ConnectionFailureReporter {
   constructor(
     private readonly backend: Backend,
     private readonly emit: (message: string) => void,
-    private readonly diagnose: (backend: Backend) => Promise<ConnectionDiagnosis> = sharedDiagnosis,
+    private readonly diagnose: (backend: Backend, host?: string) => Promise<ConnectionDiagnosis> = sharedDiagnosis,
   ) {}
 
   /** A new turn starts clean, so a failure in it gets its own card. */
@@ -207,13 +209,14 @@ export class ConnectionFailureReporter {
    * Resolves true when the cause card covers this error: it is showing
    * already, or this call showed it. Resolves false when the computer can
    * reach the provider, so the failure is something else and the caller's
-   * own error should stand.
+   * own error should stand. [host] checks that host instead of the
+   * provider's API, such as the one a sign-in is renewed through.
    */
-  async report(options: { retrying?: boolean } = {}): Promise<boolean> {
+  async report(options: { retrying?: boolean; host?: string } = {}): Promise<boolean> {
     if (this.shown) return true;
     let diagnosis: ConnectionDiagnosis;
     try {
-      diagnosis = await this.diagnose(this.backend);
+      diagnosis = await this.diagnose(this.backend, options.host);
     } catch (error) {
       console.warn(`[Connection] Diagnosis for ${this.backend} failed:`, error);
       return false;

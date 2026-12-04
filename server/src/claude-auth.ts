@@ -14,6 +14,9 @@ const OAUTH_CONFIG = {
   SCOPES: ["org:create_api_key", "user:profile", "user:inference", "user:sessions:claude_code", "user:mcp_servers", "user:file_upload"],
 };
 
+/** The host Claude Code renews its sign-in through. */
+export const CLAUDE_SIGN_IN_HOST = new URL(OAUTH_CONFIG.TOKEN_URL).hostname;
+
 export interface ClaudeAuthRequest {
   codeVerifier: string;
   state: string;

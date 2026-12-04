@@ -2464,6 +2464,11 @@ export interface ErrorServerMessage {
   sessionId?: string;
   type: "error";
   message: string;
+  /**
+   * This computer could not reach the backend's provider. The app offers
+   * Try again, which sends the chat a short message to pick up again.
+   */
+  retryable?: boolean;
   /** Set when the error belongs to a conversation and is saved in its history. */
   entryId?: string;
   sessionSeq?: number;
@@ -2727,6 +2732,8 @@ export interface SessionArchiveFailedServerMessage {
 export interface HistoryEntry {
   role: "user" | "assistant" | "tool_call" | "tool_result" | "tool_image" | "question" | "secure_input" | "browser_session" | "html_plan" | "work_review" | "todos_update" | "codex_plan" | "user_uuid" | "elicitation_url" | "prompt_suggestion" | "monitor" | "notification" | "task_state" | "permission_mode" | "model_change" | "run_boundary" | "error" | "computer_access" | "memory";
   content: string;
+  /** On an error entry: the app offers Try again, as on ErrorServerMessage. */
+  retryable?: boolean;
   /** On a model_change entry: the notice kind, as on ModelChangedServerMessage. */
   modelNotice?: ModelNotice;
   /** Display-only snapshot references; native conversation text stays unchanged. */

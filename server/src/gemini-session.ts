@@ -516,7 +516,7 @@ export class GeminiSession {
   private sessionEventDelivery = new SessionEventDelivery<ServerMessage>((message) => this.dispatchToClients(message));
   private streamSnapshots = new LatestSnapshotDispatcher<ServerMessage>((message) => this.sendImmediately(message));
   readonly connectionFailures = new ConnectionFailureReporter("gemini", (message) => {
-    const card: ErrorServerMessage = { type: "error", message, sessionId: this.sessionId || undefined };
+    const card: ErrorServerMessage = { type: "error", message, retryable: true, sessionId: this.sessionId || undefined };
     this.connectionChecked.add(card);
     this.send(card);
   });

@@ -871,7 +871,7 @@ export class CodexSession {
   private surfacedMcpAuth = new Set<string>();
   /** Shows one card with the cause when this computer cannot reach the provider. */
   readonly connectionFailures = new ConnectionFailureReporter("codex", (message) => {
-    const card: ErrorServerMessage = { type: "error", message, sessionId: this.sessionId || undefined };
+    const card: ErrorServerMessage = { type: "error", message, retryable: true, sessionId: this.sessionId || undefined };
     this.connectionChecked.add(card);
     this.send(card);
   });

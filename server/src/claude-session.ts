@@ -88,7 +88,7 @@ import { AGENT_SESSION_TOOL_DESCRIPTION, buildSocketAgentIntegrationInstructions
 import { LIFETIME_GUIDANCE } from "./fleeting-sessions";
 import { pendingSecureInputMessagesForSession, redactSecretsDeep, secureInputInventoryForAgent } from "./secure-input-store";
 import { SessionEventDelivery } from "./session-event-delivery";
-import { createClaudeAuthRequest, exchangeClaudeAuthCode, ClaudeAuthRequest } from "./claude-auth";
+import { createClaudeAuthRequest, exchangeClaudeAuthCode, ClaudeAuthRequest, CLAUDE_SIGN_IN_HOST } from "./claude-auth";
 import { getCachedModelCatalog, modelCatalogIsFresh, saveCachedModelCatalog } from "./model-catalog-store";
 import { claudeModelVersion, claudeVersionLabel, outdatedModelWarning, recordModelChange, recordModelNotice } from "./model-change";
 import { LatestSnapshotDispatcher } from "./latest-snapshot-dispatcher";
@@ -965,7 +965,7 @@ export class ClaudeSession {
   private _authErrorSent = false;  // suppress duplicate exit-code error after auth failure
   /** Shows one card with the cause when this computer cannot reach the provider. */
   readonly connectionFailures = new ConnectionFailureReporter("claude", (message) => {
-    const card: ErrorServerMessage = { type: "error", message, sessionId: this.sessionId || undefined };
+    const card: ErrorServerMessage = { type: "error", message, retryable: true, sessionId: this.sessionId || undefined };
     this.connectionChecked.add(card);
     this.send(card);
   });
@@ -5607,35 +5607,12 @@ export class ClaudeSession {
             console.error(`[SDK] Assistant error: ${assistantError}`);
             if (assistantError === 'authentication_failed') {
               this._authErrorSent = true;
-              this._startAuthLogin().then((url) => {
-                if (url) {
-                  this.send({
-                    type: "claude_auth",
-                    url,
-                    sessionId: this.sessionId || "",
-                  });
-                  if (this.sessionId) {
-                    appendHistory(this.sessionId, {
-                      role: "assistant",
-                      content: `[claude_auth:${url}]`,
-                      timestamp: now(),
-                    });
-                  }
-                } else {
-                  this.send({
-                    type: "error",
-                    message: `Authentication failed. Run \`claude auth login\` on the server to re-authenticate.`,
-                    errorType: assistantError,
-                    sessionId: this.sessionId || "",
-                  });
-                }
-              }).catch(() => {
-                this.send({
-                  type: "error",
-                  message: `Authentication failed. Run \`claude auth login\` on the server to re-authenticate.`,
-                  errorType: assistantError,
-                  sessionId: this.sessionId || "",
-                });
+              // Claude Code renews its sign-in through CLAUDE_SIGN_IN_HOST.
+              // When the renewal cannot get through, the API answers 401
+              // just as for a sign-in that ran out, so check the network
+              // before asking the user to sign in again.
+              void this.connectionFailures.report({ host: CLAUDE_SIGN_IN_HOST }).then((covered) => {
+                if (!covered) this._offerClaudeSignIn();
               });
             } else {
               this.send({
@@ -6350,6 +6327,23 @@ export class ClaudeSession {
       this.onActivity?.();
       this.onClose?.();
     }
+  }
+
+  /** Shows the sign-in card, or the manual sign-in hint when no URL could be made. */
+  private _offerClaudeSignIn(): void {
+    const fallback = () => this.send({
+      type: "error",
+      message: `Authentication failed. Run \`claude auth login\` on the server to re-authenticate.`,
+      errorType: "authentication_failed",
+      sessionId: this.sessionId || "",
+    });
+    this._startAuthLogin().then((url) => {
+      if (!url) return fallback();
+      this.send({ type: "claude_auth", url, sessionId: this.sessionId || "" });
+      if (this.sessionId) {
+        appendHistory(this.sessionId, { role: "assistant", content: `[claude_auth:${url}]`, timestamp: new Date().toISOString() });
+      }
+    }).catch(fallback);
   }
 
   /** Generate our own OAuth PKCE auth URL (no CLI subprocess needed). */

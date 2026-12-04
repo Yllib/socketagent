@@ -1642,6 +1642,7 @@ export function recordSessionError(sessionId: string, message: ErrorServerMessag
   const entry = appendHistory(sessionId, {
     role: "error",
     content: message.message,
+    ...(message.retryable ? { retryable: true } : {}),
     timestamp: new Date().toISOString(),
   });
   message.entryId = entry.entryId;

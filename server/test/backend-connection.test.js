@@ -68,12 +68,28 @@ test("with a proxy set, the proxy is the hop that counts", async () => {
 test("the card says what is wrong and what happens next", () => {
   assert.equal(
     connectionFailureMessage("codex", { cause: "offline" }),
-    "Codex can't reach OpenAI. This computer is not connected to a network. Send your message again once it is fixed.",
+    "Codex can't reach OpenAI. This computer is not connected to a network. Tap Try again once it is fixed.",
   );
   assert.equal(
     connectionFailureMessage("claude", { cause: "dns" }, { retrying: true, env: {} }),
-    "Claude can't reach Anthropic. This computer can't look up api.anthropic.com, so its internet connection or DNS is down. Claude keeps retrying for a few minutes.",
+    "Claude can't reach Anthropic. This computer can't look up api.anthropic.com, so its internet connection or DNS is down. Claude keeps retrying for a few minutes, or tap Try again once it is fixed.",
   );
+});
+
+// A sign-in that can't be renewed for lack of network looks like one that ran
+// out, so the auth path checks the renewal host before asking to sign in.
+test("a report can check another host, and the card names it", async () => {
+  /** @type {(string | undefined)[]} */
+  const checked = [];
+  /** @type {string[]} */
+  const cards = [];
+  const reporter = new ConnectionFailureReporter("claude", (message) => cards.push(message), async (_backend, host) => {
+    checked.push(host);
+    return { cause: "dns" };
+  });
+  assert.equal(await reporter.report({ host: "platform.claude.com" }), true);
+  assert.deepEqual(checked, ["platform.claude.com"]);
+  assert.match(cards[0], /can't look up platform\.claude\.com/);
 });
 
 test("a burst of errors in one turn shows one card", async () => {

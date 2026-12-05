@@ -2519,6 +2519,12 @@ export interface ResumeHistoryOptions {
   knownEntryRevisions?: number[][];
   /** sha256 of `${sessionSeq}:${entryId}\n` over the same entries. */
   knownEntryIdentityDigest?: string;
+  /**
+   * `[sessionSeq, revision]` for cached entries older than the listed ones
+   * whose revision is above 1. Revised cards the client already holds at
+   * their stored revision are not resent.
+   */
+  knownOlderRevisions?: number[][];
   minEntries?: number;
   recentUserPrompts?: number;
   maxDeltaEntries?: number;
@@ -2714,17 +2720,25 @@ export function getResumeHistoryPage(
   let fallbackReason: string | undefined;
 
   const knownHistoryOffset = options.knownHistoryOffset;
+  // Without this list every revised card in the cached window is resent,
+  // because the server cannot tell which revisions the client holds.
+  const heldOlder = parseKnownEntryRevisions(options.knownOlderRevisions)?.revisions;
   /** Interactive cards older than the listed entries that changed since they were cached. */
   const revisedBefore = (firstListedSeq: number): HistoryEntry[] => {
     if (!Number.isSafeInteger(knownHistoryOffset) || knownHistoryOffset! < 0) return [];
     const cachedStart = database.getPage(sessionId, knownHistoryOffset!, 1)[0];
     if (!cachedStart?.sessionSeq || cachedStart.sessionSeq >= firstListedSeq) return [];
-    return database.getRevisedInteractionsBetween(
+    const revised = database.getRevisedInteractionsBetween(
       sessionId,
       cachedStart.sessionSeq,
       firstListedSeq - 1,
-      maxDeltaEntries + 1,
+      maxDeltaEntries + 1 + (heldOlder?.size ?? 0),
     );
+    if (!heldOlder) return revised;
+    return revised.filter((entry) => {
+      const held = entry.sessionSeq === undefined ? undefined : heldOlder.get(entry.sessionSeq);
+      return held === undefined || entry.revision === undefined || held < entry.revision;
+    });
   };
   const deltaPage = (
     label: string,

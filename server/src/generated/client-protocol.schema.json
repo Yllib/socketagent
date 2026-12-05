@@ -925,6 +925,15 @@
             "knownEntryIdentityDigest": {
               "type": "string"
             },
+            "knownOlderRevisions": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              }
+            },
             "openTraceId": {
               "type": "string"
             },

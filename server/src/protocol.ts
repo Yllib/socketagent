@@ -460,6 +460,13 @@ export interface ResumeSessionMessage {
   knownEntryRevisions?: number[][];
   /** sha256 of `${sessionSeq}:${entryId}\n` over the same entries, so a reused sequence is caught. */
   knownEntryIdentityDigest?: string;
+  /**
+   * `[sessionSeq, revision]` for cached entries older than
+   * `knownEntryRevisions` whose revision is above 1, ascending. The server
+   * then resends only the older cards whose stored revision is newer. Without
+   * it, every revised card in the cached window is resent.
+   */
+  knownOlderRevisions?: number[][];
   /** Optional client trace identifier for click-to-ready diagnostics. */
   openTraceId?: string;
 }

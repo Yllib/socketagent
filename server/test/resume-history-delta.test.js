@@ -123,6 +123,29 @@ test("an entry revised after it was cached is re-sent at its new revision", () =
   }
 });
 
+test("an old revised card is resent only when the phone holds an older revision", () => {
+  const sessionId = `test-resume-older-${randomUUID()}`;
+  try {
+    const first = turn(sessionId, 1);
+    const second = turn(sessionId, 2);
+    const finished = appendHistory(sessionId, { ...first.task, status: "completed", revision: 2 });
+    // The phone caches both turns but lists only the second as its window.
+    const listed = [...second.live, ...second.hidden].sort((a, b) => a.sessionSeq - b.sessionSeq);
+    const window = { ...cursorFor(listed), knownHistoryOffset: 0 };
+    const resent = (/** @type {number[][] | undefined} */ knownOlderRevisions) =>
+      getResumeHistoryPage(sessionId, { ...window, knownOlderRevisions }).entries.map((entry) => entry.entryId);
+
+    // Today's behavior without the list: every revised card is resent.
+    assert.deepEqual(resent(undefined), [first.task.entryId]);
+    assert.deepEqual(resent([[Number(finished.sessionSeq), 2]]), []);
+    assert.deepEqual(resent([[Number(finished.sessionSeq), 1]]), [first.task.entryId]);
+    // A malformed list is ignored rather than trusted.
+    assert.deepEqual(resent([[0, 2]]), [first.task.entryId]);
+  } finally {
+    deleteSessionArtifacts(sessionId);
+  }
+});
+
 test("a cache whose identities no longer match falls back to a fresh page", () => {
   const sessionId = `test-resume-identity-${randomUUID()}`;
   try {

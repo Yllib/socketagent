@@ -5999,6 +5999,9 @@ function createConnectionHandler(
           knownEntryIdentityDigest: typeof msg.knownEntryIdentityDigest === "string"
             ? msg.knownEntryIdentityDigest
             : undefined,
+          knownOlderRevisions: Array.isArray(msg.knownOlderRevisions)
+            ? msg.knownOlderRevisions
+            : undefined,
         });
         const historyKind = page.historyKind;
         const todos = getTodos(msg.sessionId);

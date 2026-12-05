@@ -89,7 +89,7 @@ import { MAX_HANDSHAKE_FRAME_BYTES } from "./transport-v2";
 import { BIN_MARKER_UPLOAD_CHUNK, DirectClientTransport } from "./direct-client-transport";
 import { broadcastDirectCapabilities, closeDroppedKey, removeRegisteredKey } from "./device-removal";
 import { hasOriginHeader, hasReadableTarget, isLoopbackRequest } from "./loopback-request";
-import { ViewHub, parseViewSet } from "./view-hub";
+import { ViewHub, contentRevision, parseViewSet, type ViewRow } from "./view-hub";
 import { DeviceRegistry, STATE_RESET_HINT, computerAccessSchema, computerConfirmSchema, isValidPublicKey, normalizePublicKey, type ComputerAccess, type DevicePlatform } from "./device-registry";
 import { retiredPassKeysOf, verifiedPassKey } from "./account-pass";
 import { DeviceAuthGate, inheritedVouchedBy, recordApprovedDevice } from "./device-auth";
@@ -645,17 +645,13 @@ const transcriptViewArgs = z.object({
 });
 
 const views = new ViewHub({
-  sessions: () => ({
-    kind: "value",
-    key: "",
-    compute: () => {
-      refreshNativeSessionListInBackground("view_subscribe");
-      // The last broadcast list, so a reconnecting app's hash matches. The
-      // quick list differs from the native-refreshed one and would resend
-      // the whole list on every reset.
-      return lastSessionListValue ?? { sessions: immediateEnrichedSessions().map(sessionListSummary) };
-    },
-  }),
+  // Apps that ask for rows get one row per session, so a change sends only
+  // the sessions it touched. Older apps get the whole list as one value.
+  sessions: (args) => {
+    refreshNativeSessionListInBackground("view_subscribe");
+    if (isRecord(args) && args.rows === true) return { kind: "rows", key: "", baseByHash: true, compute: sessionListRows };
+    return { kind: "value", key: "", compute: currentSessionListValue };
+  },
   status: () => ({ kind: "value", key: "", compute: buildStatusSyncPayload }),
   // Every stored row of one session from `fromSeq` on, sent as row patches.
   // `fromSeq` is pinned on the first read so new rows never shift the page.
@@ -1433,11 +1429,35 @@ function immediateEnrichedSessions(): SessionInfo[] {
 let lastSessionListBroadcastJson: string | undefined;
 let lastSessionListValue: { sessions: ReturnType<typeof sessionListSummary>[] } | undefined;
 
+/**
+ * The last broadcast list, so a reconnecting app's hash matches. The quick
+ * list differs from the native-refreshed one and would resend the whole list
+ * on every reset.
+ */
+function currentSessionListValue(): { sessions: ReturnType<typeof sessionListSummary>[] } {
+  return lastSessionListValue ?? { sessions: immediateEnrichedSessions().map(sessionListSummary) };
+}
+
+let sessionRowsCache: { source: object; rows: (ReturnType<typeof sessionListSummary> & ViewRow)[] } | undefined;
+
+/** The session list as view rows, keyed by session ID. Computed once per broadcast list. */
+function sessionListRows(): { meta: Record<string, never>; rows: readonly ViewRow[] } {
+  const value = currentSessionListValue();
+  if (sessionRowsCache?.source !== value) {
+    sessionRowsCache = {
+      source: value,
+      rows: value.sessions.map((session) => ({ ...session, entryId: session.id, revision: contentRevision(JSON.stringify(session)) })),
+    };
+  }
+  return { meta: {}, rows: sessionRowsCache.rows };
+}
+
 function sendSessionListBroadcast(enriched: SessionInfo[], reason: string, startedAt = Date.now()): void {
   const stringifyStartedAt = Date.now();
   const sessions = enriched.map(sessionListSummary);
   lastSessionListValue = { sessions };
   views.publish("sessions", "", lastSessionListValue);
+  views.invalidate("sessions", "");
   const msg = JSON.stringify({ type: "session_list", sessions });
   if (msg === lastSessionListBroadcastJson) return;
   lastSessionListBroadcastJson = msg;
@@ -5813,6 +5833,15 @@ function createConnectionHandler(
       }
 
       case "resume_session": {
+        // Times each step, logged when the whole resume is slow.
+        const resumeStartedAt = performance.now();
+        let resumeStepAt = resumeStartedAt;
+        const resumeSteps: string[] = [];
+        const resumeStep = (name: string): void => {
+          const now = performance.now();
+          resumeSteps.push(`${name}=${Math.round(now - resumeStepAt)}`);
+          resumeStepAt = now;
+        };
         const historyRequestId = typeof msg.historyRequestId === "string"
           ? msg.historyRequestId
           : undefined;
@@ -5883,12 +5912,15 @@ function createConnectionHandler(
           broadcastSessionList();
           break;
         }
+        resumeStep("lookup");
         await waitForManagedBackendUpdate();
+        resumeStep("backend_update");
         if (sessionInfo.backend === "codex" && await codexUnavailable()) {
           await sendCodexUnavailable("This is a Codex session, but Codex is not available on this server", msg.sessionId);
           break;
         }
         if (sessionInfo.backend === "gemini" && await geminiUnavailable(msg.sessionId)) break;
+        resumeStep("availability");
 
         // Check if this session is still running in the background
         const existing = await recoverCanonicalLiveSession(msg.sessionId);
@@ -5903,6 +5935,7 @@ function createConnectionHandler(
           activeSession._resumeSessionId = msg.sessionId;
           await restorePersistedAgentSettings(activeSession, sessionInfo);
         }
+        resumeStep(existing ? "reattach" : "create");
         activeSessionId = msg.sessionId;
         activeSession.setTtsEnabled(pendingTtsEnabled);
         activeSession.setTtsEngine(pendingTtsEngine);
@@ -5931,6 +5964,7 @@ function createConnectionHandler(
         );
         if (!existing) void activeSession.refreshSupportedModels();
 
+        resumeStep("settings");
         // First paint is deliberately bounded. If the client has an authoritative
         // cached sequence, send only newer durable entries; otherwise send a
         // byte-capped latest page. Older context remains available via pagination.
@@ -6000,6 +6034,7 @@ function createConnectionHandler(
             : "cursor=none";
         console.log(`[ResumeHistory] sent ${historyKind} for ${msg.sessionId}: entries=${page.entries.length} bytes=${historyBytes} taskStates=${taskStates.length} taskStateBytes=${taskStateBytes} total=${page.total} offset=${page.offset} ms=${Date.now() - historyStartMs} ${cursor}${page.fallbackReason ? ` fallback="${page.fallbackReason}"` : ""}${openTraceId ? ` trace=${openTraceId}` : ""}`);
 
+        resumeStep("history");
         // Check for missed messages from Claude Code's session file
         const lastTimestamp = getLastHistoryTimestamp(msg.sessionId);
         if (sessionInfo.backend === "codex" && !contextCleared) {
@@ -6030,6 +6065,7 @@ function createConnectionHandler(
           }
         }
 
+        resumeStep("missed");
         if (!contextCleared && !activeSessions.has(msg.sessionId)) {
           startExternalNativeWatcher(sessionInfo);
         } else {
@@ -6103,7 +6139,10 @@ function createConnectionHandler(
             });
           }
         }
-
+        resumeStep("rest");
+        if (performance.now() - resumeStartedAt > 300) {
+          console.log(`[Perf] resume_session ${msg.sessionId} steps ${resumeSteps.join(" ")}`);
+        }
         break;
       }
 

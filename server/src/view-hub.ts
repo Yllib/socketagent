@@ -10,8 +10,9 @@ import { createHash } from "crypto";
  * last applied, and resets its whole set when it does not.
  *
  * A value view sends its whole value when it changes. A row view (a
- * transcript) sends patches: rows whose revision changed, and the IDs of rows
- * that left it.
+ * transcript, the session list) sends patches: rows whose revision changed,
+ * and the IDs of rows that left it. A patch from nothing carries `full`, and
+ * the app drops any rows it held before applying it.
  */
 
 export type ViewValue = Record<string, unknown>;
@@ -22,10 +23,18 @@ export interface ViewRow {
   revision?: number;
 }
 
-/** A query bound to its arguments. `key` scopes publishes and invalidations, for example a session ID. */
+/**
+ * A query bound to its arguments. `key` scopes publishes and invalidations,
+ * for example a session ID. A row view with `baseByHash` lets a returning app
+ * name the rows it holds by their hash alone, so it need not list them: the
+ * hub keeps the last few row sets of the view to patch from.
+ */
 export type ViewQuery =
   | { kind: "value"; key: string; compute(): ViewValue }
-  | { kind: "rows"; key: string; compute(): { meta: ViewValue; rows: readonly ViewRow[] } };
+  | { kind: "rows"; key: string; baseByHash?: boolean; compute(): { meta: ViewValue; rows: readonly ViewRow[] } };
+
+/** Row sets kept per row view for `baseByHash`. */
+const REMEMBERED_ROW_SETS = 16;
 
 /** Validates a query's arguments and binds them. Throws when they are invalid. */
 export type ViewResolver = (args: unknown) => ViewQuery;
@@ -82,6 +91,11 @@ export function viewHash(valueJson: string): string {
   return createHash("sha256").update(valueJson).digest("base64url").slice(0, 22);
 }
 
+/** A row revision for rows with no counter of their own: 48 bits of the row's hash. */
+export function contentRevision(rowJson: string): number {
+  return Number.parseInt(createHash("sha256").update(rowJson).digest("hex").slice(0, 12), 16);
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -112,6 +126,8 @@ export class ViewHub {
   private readonly connections = new Map<object, Map<string, Connection>>();
   private readonly pending = new Set<string>();
   private flushScheduled = false;
+  /** For `baseByHash` row views: recent row sets by hash, oldest first. */
+  private readonly rememberedRows = new Map<string, Map<string, Map<string, number>>>();
 
   constructor(private readonly views: Readonly<Record<string, ViewResolver>>) {}
 
@@ -145,7 +161,7 @@ export class ViewHub {
         const subscription: Subscription = {
           view: add.view,
           query,
-          held: query.kind === "rows" ? parseKnownRows(add.known) : new Map<string, number>(),
+          held: query.kind === "rows" ? this.heldRows(add, query) : new Map<string, number>(),
         };
         const update = this.refresh(add.queryId, subscription, add.knownHash);
         connection.queries.set(add.queryId, subscription);
@@ -283,6 +299,7 @@ export class ViewHub {
     const metaJson = JSON.stringify(meta);
     const next = rowVersions(rows);
     const hash = rowsHash(metaJson, next);
+    if (query.baseByHash) this.rememberRows(subscription.view, query.key, hash, next);
     if (hash === subscription.hash) return undefined;
     subscription.hash = hash;
     if (hash === knownHash) {
@@ -295,13 +312,40 @@ export class ViewHub {
     }
     const remove: string[] = [];
     for (const entryId of subscription.held.keys()) if (!next.has(entryId)) remove.push(entryId);
+    const full = subscription.held.size === 0;
     subscription.held = next;
     return {
       queryId,
       json: `{"queryId":${queryId},"hash":${JSON.stringify(hash)},"meta":${metaJson},` +
-        `"upsert":[${upsert.join(",")}],"remove":${JSON.stringify(remove)}}`,
+        `"upsert":[${upsert.join(",")}],"remove":${JSON.stringify(remove)}${full ? `,"full":true` : ""}}`,
       summary: `${subscription.view} (+${upsert.length} -${remove.length} rows)`,
     };
+  }
+
+  /**
+   * The rows a new subscription starts from: the ones the app listed, or for
+   * a `baseByHash` view the remembered set its hash names. Empty when the hub
+   * cannot tell, and the first patch then carries every row.
+   */
+  private heldRows(add: ViewSetAdd, query: Extract<ViewQuery, { kind: "rows" }>): Map<string, number> {
+    if (add.known || !query.baseByHash || !add.knownHash) return parseKnownRows(add.known);
+    const remembered = this.rememberedRows.get(`${add.view}\0${query.key}`)?.get(add.knownHash);
+    return remembered ? new Map(remembered) : new Map<string, number>();
+  }
+
+  private rememberRows(view: string, key: string, hash: string, rows: Map<string, number>): void {
+    const id = `${view}\0${key}`;
+    let sets = this.rememberedRows.get(id);
+    if (!sets) {
+      sets = new Map();
+      this.rememberedRows.set(id, sets);
+    }
+    sets.delete(hash);
+    sets.set(hash, rows);
+    for (const oldest of sets.keys()) {
+      if (sets.size <= REMEMBERED_ROW_SETS) break;
+      sets.delete(oldest);
+    }
   }
 
   /** Confirms that the app's copy is current without resending it. */
@@ -319,7 +363,7 @@ export class ViewHub {
         if (connection === skip) continue;
         const updates: Update[] = [];
         for (const [queryId, subscription] of connection.queries) {
-          if (subscription.view !== view || subscription.query.key !== key || subscription.hash === hash) continue;
+          if (subscription.view !== view || subscription.query.kind !== "value" || subscription.query.key !== key || subscription.hash === hash) continue;
           subscription.hash = hash;
           updates.push({
             queryId,

@@ -107,6 +107,21 @@ whole page:
 - User rows store `clientMessageId`, the app's local message ID the prompt
   was sent with.
 
+The session list as rows: an app that adds `sessions` with
+`args: { rows: true }` gets it as a row view, one row per session with
+`entryId` set to the session ID and `revision` set to 48 bits of the row's
+hash. A change sends only the sessions it touched. A server that predates
+this ignores the args and sends the whole value, and the app handles both.
+
+- The app names its rows by `knownHash` alone, with no `known` list, so a
+  reconnect does not upload one entry per session. The hub keeps the last 16
+  row sets of the view by hash (`baseByHash`) and patches from the one the
+  hash names.
+- When the hub does not know the hash, as after a server restart, the patch
+  carries every row and `"full": true`, and the app drops the rows it held.
+- The app saves its rows and hash to disk (`session-rows-v1`), so the first
+  reconnect after the app restarts also gets only what changed.
+
 The app follows the open session: when it changes, it removes the old query
 and adds a new one in the next `view_set`. Older pages the user scrolls back
 to still load through `load_more_history`.

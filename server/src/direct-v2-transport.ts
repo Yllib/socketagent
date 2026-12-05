@@ -21,12 +21,12 @@ import {
   type PendingNotice,
   type TransportResponder,
 } from "./transport-responder";
+import { BIN_MARKER_JSON, encodeJsonRecord, supportsCompressedJson } from "./json-record-wire";
 import { closeThenDestroy } from "./socket-teardown";
 import { MAX_HANDSHAKE_FRAME_BYTES, parseHs1Frame, TRANSPORT_VERSION } from "./transport-v2";
 import { errorMessage, isRecord } from "./value-guards";
 
 // First byte of a binary record's plaintext.
-const BIN_MARKER_JSON = 0x4A;
 const BIN_MARKER_UPLOAD_CHUNK = 0x42;
 const CLOSE_POLICY_VIOLATION = 1008;
 const CLOSE_NORMAL = 1000;
@@ -85,6 +85,8 @@ export class DirectV2Transport implements ClientTransport {
   private handshakeUsed = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private binaryEnabled = false;
+  /** The app reads 'Z' records, so large JSON messages go deflated. */
+  private compressedJsonEnabled = false;
   private binaryFileDownloadEnabled = false;
   private binaryBrowserFramesEnabled = false;
   supportsRawSdkEvents = false;
@@ -314,6 +316,7 @@ export class DirectV2Transport implements ClientTransport {
     const caps = handshake.caps;
     this.state = "open";
     this.binaryEnabled = caps.binaryEnvelope === true;
+    this.compressedJsonEnabled = supportsCompressedJson(caps);
     this.binaryFileDownloadEnabled = supportsBinaryFileDownload(caps);
     this.binaryBrowserFramesEnabled = supportsBinaryBrowserFrames(caps);
     this.supportsSessionEventAck = supportsSessionEventAcknowledgement(caps);
@@ -355,7 +358,7 @@ export class DirectV2Transport implements ClientTransport {
     const channel = this.handshake?.channel;
     if (!channel || this.ws.readyState !== WebSocket.OPEN) return;
     if (this.binaryEnabled) {
-      this.ws.send(channel.sealBinary(Buffer.concat([Uint8Array.of(BIN_MARKER_JSON), Buffer.from(data, "utf8")])), { binary: true });
+      this.ws.send(channel.sealBinary(encodeJsonRecord(data, this.compressedJsonEnabled)), { binary: true });
     } else {
       this.ws.send(JSON.stringify(channel.sealText(data)));
     }
@@ -367,6 +370,7 @@ export class DirectV2Transport implements ClientTransport {
   }
 
   setClientCapabilities(message: unknown): void {
+    this.compressedJsonEnabled = supportsCompressedJson(message);
     this.binaryFileDownloadEnabled = supportsBinaryFileDownload(message);
     this.binaryBrowserFramesEnabled = supportsBinaryBrowserFrames(message);
   }

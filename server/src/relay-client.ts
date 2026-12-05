@@ -22,6 +22,7 @@ import { supportsBinaryBrowserFrames } from "./browser-frame-wire";
 import type { DeviceAuthOutcome, PeerAdmission, RelayLane } from "./device-auth";
 import { STATE_RESET_HINT, type DevicePlatform } from "./device-registry";
 import { MAX_HANDSHAKE_FRAME_BYTES, TRANSPORT_VERSION, type TransportChannel } from "./transport-v2";
+import { BIN_MARKER_JSON, encodeJsonRecord, supportsCompressedJson } from "./json-record-wire";
 import type { RelayPushRequest } from "./push-sealing";
 import type { RelayPushToken } from "./push-notifications";
 import {
@@ -34,7 +35,6 @@ import {
 } from "./transport-responder";
 
 // Binary envelope plaintext markers — first byte of the decrypted payload.
-const BIN_MARKER_JSON = 0x4A;          // 'J' — UTF-8 JSON message follows
 const BIN_MARKER_UPLOAD_CHUNK = 0x42;  // 'B' — upload chunk: [1 idLen][idBytes][4 chunkIdx BE][bytes]
 const LEGACY_PEER_ID = "legacy";
 const MAX_PENDING_PEERS = 8;
@@ -198,6 +198,8 @@ interface RelayPeer {
   auth: RelayPeerAuth;
   pendingTimer: ReturnType<typeof setTimeout> | null;
   binaryEnabled: boolean;
+  /** Reads 'Z' records, so large JSON messages go deflated. */
+  supportsCompressedJson: boolean;
   supportsSessionEventAck: boolean;
   supportsMonitorOutputAck: boolean;
   supportsBinaryFileDownload: boolean;
@@ -775,6 +777,7 @@ export class RelayClient {
         auth: "pending",
         pendingTimer: null,
         binaryEnabled: false,
+        supportsCompressedJson: false,
         supportsSessionEventAck: false,
         supportsMonitorOutputAck: false,
         supportsBinaryFileDownload: false,
@@ -902,10 +905,7 @@ export class RelayClient {
 
     const json = JSON.stringify(msg);
     if (peer.binaryEnabled) {
-      const jsonBytes = new TextEncoder().encode(json);
-      const plaintext = new Uint8Array(jsonBytes.length + 1);
-      plaintext[0] = BIN_MARKER_JSON;
-      plaintext.set(jsonBytes, 1);
+      const plaintext = encodeJsonRecord(json, peer.supportsCompressedJson);
       this.sendRawFrameToPeer(peerId, channel.sealBinary(plaintext), true);
     } else {
       this.sendRawFrameToPeer(peerId, JSON.stringify(channel.sealText(json)), false);
@@ -1169,6 +1169,7 @@ export class RelayClient {
   private openV2Peer(peerId: string, peer: RelayPeer, handshake: AcceptedHandshake, pairingUpdate?: PairingUpdate): void {
     const caps = handshake.caps;
     peer.binaryEnabled = caps.binaryEnvelope === true;
+    peer.supportsCompressedJson = supportsCompressedJson(caps);
     peer.supportsSessionEventAck = supportsSessionEventAcknowledgement(caps);
     peer.supportsMonitorOutputAck = supportsMonitorOutputAcknowledgement(caps);
     peer.supportsBinaryFileDownload = supportsBinaryFileDownload(caps);
@@ -1418,6 +1419,7 @@ export class RelayClient {
       peer.supportsMonitorOutputAck = supportsMonitorOutputAcknowledgement(msg);
       peer.supportsBinaryFileDownload = supportsBinaryFileDownload(msg);
       peer.supportsBinaryBrowserFrames = supportsBinaryBrowserFrames(msg);
+      peer.supportsCompressedJson = supportsCompressedJson(msg);
       this.recomputePeerCapabilities();
       if (wantsBinary && !peer.binaryEnabled) {
         peer.binaryEnabled = true;

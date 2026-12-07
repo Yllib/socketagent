@@ -493,7 +493,7 @@ test("intake items open, update, close and reopen one card, and each is claimed"
   assert.equal(cards[0].id, cardId);
 });
 
-test("a saved answer survives an agent's edit, reaches agents once sent, and goes with its ask", async () => {
+test("a saved answer survives an agent's edit and a repeated question, reaches agents once sent, and goes with its ask", async () => {
   const relay = new FakeRelay();
   const s = secret();
   const session = chat("Release chat");
@@ -523,6 +523,13 @@ test("a saved answer survives an agent's edit, reaches agents once sent, and goe
   ok(await tool(a.store, session, { action: "update", card_id: id, notes: "Built" }));
   assert.deepEqual(relayRecord(relay, s, `card.${id}`).reply, { approved: true, text: "After 6pm", at: 1 });
   assert.equal((await listed()).reply, undefined, "a saved answer stays private until sent");
+
+  ok(await tool(a.store, session, { action: "update", card_id: id, ask: { kind: "approve", text: "Ship 1.4 tonight?" } }));
+  assert.deepEqual(relayRecord(relay, s, `card.${id}`).reply, { approved: true, text: "After 6pm", at: 1 }, "asking the same question keeps an unsent answer");
+  const replaced = await tool(a.store, session, { action: "update", card_id: id, ask: { kind: "approve", text: "Ship 1.5 tonight?" } });
+  assert.match(replaced.error ?? "", /hasn't sent it yet/);
+  assert.equal(relayRecord(relay, s, `card.${id}`).ask.text, "Ship 1.4 tonight?");
+  assert.deepEqual(relayRecord(relay, s, `card.${id}`).reply, { approved: true, text: "After 6pm", at: 1 }, "a new question can't erase an unsent answer");
 
   await answer({ approved: true, text: "After 6pm", at: 1, sentAt: 2 });
   assert.deepEqual((await listed()).reply, { approved: true, text: "After 6pm", sentAt: new Date(2).toISOString() });

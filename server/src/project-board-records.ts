@@ -96,7 +96,7 @@ export interface BoardCard {
   detail: string;
   waitingOn?: CardWaitingOn;
   ask?: CardAsk;
-  /** The user's answer to ask. It belongs to that ask and goes when the ask changes or clears. */
+  /** The user's answer to ask. It belongs to that ask and goes when the ask changes or clears; see replyForNewAsk. */
   reply?: CardReply;
   links: CardLink[];
   history: CardMove[];
@@ -280,6 +280,23 @@ export function checkCard(card: BoardCard, config: BoardConfig): string | null {
 }
 
 /**
+ * The answer [card] keeps when an agent sets [ask] on it. Asking the same
+ * question again, say to add the chat, keeps an answer the user saved but
+ * hasn't sent; a sent answer goes, so the question waits for a new one.
+ * A different question while an unsent answer waits is refused, because it
+ * would erase what the user wrote.
+ */
+function replyForNewAsk(card: BoardCard, ask: CardAsk, config: BoardConfig): { reply?: CardReply } | { error: string } {
+  const reply = card.reply;
+  if (!reply || reply.sentAt !== undefined) return {};
+  if (card.ask?.kind === ask.kind && card.ask.text === ask.text) return { reply };
+  return {
+    error: `The user saved an answer to this card's question and hasn't sent it yet. A new question would erase it, so this change was not applied. `
+      + `Wait for the answer, or move the card out of ${statusLabel(config, card.status)} first if the question must change.`,
+  };
+}
+
+/**
  * Applies [change] to [base], the record as the relay last had it (undefined
  * when it has none). Returns the new record or why the change no longer fits.
  */
@@ -303,6 +320,9 @@ export function applyChange(base: RecordValue | undefined, change: BoardChange, 
   if (!card) {
     return { ok: false, error: isTombstone(base) ? `Card ${change.cardId} was deleted.` : `No card ${change.cardId} on this board.` };
   }
+  const newAsk = change.kind === "update" ? change.changes.ask : change.ask;
+  const kept = newAsk ? replyForNewAsk(card, newAsk, config) : undefined;
+  if (kept && "error" in kept) return { ok: false, error: kept.error };
   let next: BoardCard;
   if (change.kind === "update") {
     const { changes } = change;
@@ -314,7 +334,7 @@ export function applyChange(base: RecordValue | undefined, change: BoardChange, 
       ...(changes.links !== undefined ? { links: changes.links ?? [] } : {}),
       waitingOn: changes.waitingOn === undefined ? card.waitingOn : changes.waitingOn ?? undefined,
       ask: changes.ask === undefined ? card.ask : changes.ask ?? undefined,
-      reply: changes.ask === undefined ? card.reply : undefined,
+      reply: changes.ask === undefined ? card.reply : kept?.reply,
       updatedAt: change.at,
     };
   } else {
@@ -335,7 +355,7 @@ export function applyChange(base: RecordValue | undefined, change: BoardChange, 
       status: change.to,
       // An ask belongs to a status that waits on the user. Leaving one answers it.
       ask: change.ask ?? (target?.kind === "user" ? card.ask : undefined),
-      reply: change.ask ? undefined : card.reply,
+      reply: change.ask ? kept?.reply : card.reply,
       history: moved
         ? [...card.history, { at: change.at, by: change.by, from: card.status, to: change.to, why: change.why }].slice(-MAX_HISTORY)
         : card.history,

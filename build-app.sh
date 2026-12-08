@@ -249,7 +249,7 @@ if ! $BUNDLE; then
   # Refuse to publish a stale or mislabeled APK. Android's manifest parser runs
   # before the artifact is copied or any release commits are made.
   echo "  Verifying embedded app version..."
-  REMOTE_BADGING="$(ssh "$REMOTE_HOST" "powershell -NoProfile -Command \"\$aapt = Get-ChildItem '$REMOTE_ANDROID_HOME/build-tools' -Recurse -Filter aapt.exe | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName; if (-not \$aapt) { throw 'aapt.exe not found' }; & \$aapt dump badging '$REMOTE_DIR/$REMOTE_ARTIFACT_RELATIVE' | Select-Object -First 1\"" | tr -d '\r')"
+  REMOTE_BADGING="$(ssh "$REMOTE_HOST" "powershell -NoProfile -Command \"\$aapt = Get-ChildItem '$REMOTE_ANDROID_HOME/build-tools' -Recurse -Filter aapt.exe | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName; if (-not \$aapt) { throw 'aapt.exe not found' }; \$badging = & \$aapt dump badging '$REMOTE_DIR/$REMOTE_ARTIFACT_RELATIVE'; \$badging | Select-Object -First 1\"" | tr -d '\r')"
   echo "  [remote] $REMOTE_BADGING"
   if [[ "$REMOTE_BADGING" != *"versionName='$NEW_VERSION'"* ]]; then
     echo "Embedded APK version name does not match release: expected $NEW_VERSION" >&2

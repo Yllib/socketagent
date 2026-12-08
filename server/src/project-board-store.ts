@@ -12,13 +12,16 @@ import {
   type BoardKeys,
 } from "./project-board-crypto";
 import {
+  BoardBatchUnsupportedError,
   BoardConflictError,
   BoardGoneError,
   BoardRejectedError,
   BoardUnavailableError,
+  MAX_BATCH_WRITES,
   ProjectBoardRelay,
   relayHttpBase,
   type BoardFetch,
+  type RelayBatchResult,
 } from "./project-board-relay";
 import {
   applyChange,
@@ -76,6 +79,13 @@ const RETRY_MS = 60_000;
  */
 const STALL_MS = 30_000;
 const MAX_CONFLICT_RETRIES = 4;
+/**
+ * A pull this recent stands in for a new one. The relay counts every request
+ * against an hourly allowance shared by every device behind one router, and
+ * an agent working the board makes many calls a minute. Writes stay correct
+ * on a slightly old copy: each is a compare-and-swap, and a conflict pulls.
+ */
+const PULL_FRESH_MS = 15_000;
 
 /** A board operation went [STALL_MS] without relay progress and was abandoned. */
 class BoardStalledError extends Error {
@@ -117,6 +127,29 @@ type OutboxEntry = z.output<typeof outboxEntrySchema>;
 interface CachedRecord {
   version: number;
   value: RecordValue;
+}
+
+/** One record ready to send: the queued entries that make it, applied to the cached copy. */
+interface PreparedWrite {
+  recordId: string;
+  base?: CachedRecord;
+  value: RecordValue;
+  ciphertext: string;
+  applied: OutboxEntry[];
+}
+
+/** Why the relay turned requests away (429 or 503), until one succeeds. */
+interface Refusal {
+  text: string;
+  /** Seconds until the relay's rate-limit window ends, when it said. */
+  retryAfter?: number;
+}
+
+/** When the agent may try a refused write again, in words. */
+function retryWhen(refusal: Refusal): string {
+  if (!refusal.retryAfter || refusal.retryAfter <= 90) return "try again in a minute";
+  const minutes = Math.ceil(refusal.retryAfter / 60);
+  return `the relay takes board writes again in about ${minutes} minutes, so wait until then`;
 }
 
 function isBoardChange(value: unknown): value is BoardChange {
@@ -184,8 +217,12 @@ export class BoardReplica {
   private readonly failures = new Map<string, string>();
   private queue: Promise<unknown> = Promise.resolve();
   private retryTimer: NodeJS.Timeout | null = null;
-  /** Why the relay turned away the last flush (429 or 503), until a request succeeds. */
-  private refusal: string | null = null;
+  /** Why the relay turned away the last request (429 or 503), until a request succeeds. */
+  private refusal: Refusal | null = null;
+  /** When the last pull succeeded; see PULL_FRESH_MS. */
+  private pulledAt = 0;
+  /** The relay answered 404 to a batch write, so this replica sends one record at a time. */
+  private batchUnsupported = false;
   private online = true;
   private gone = false;
   /** What the running operation is doing, and since when, for the stall log. */
@@ -200,6 +237,7 @@ export class BoardReplica {
     private readonly relay: ProjectBoardRelay | null,
     private readonly onGone: () => void,
     private readonly stallMs = STALL_MS,
+    private readonly pullFreshMs = PULL_FRESH_MS,
   ) {
     const cache = readJson(this.cacheFile, cacheFileSchema);
     // A cache from an earlier secret belongs to a rotated board; its records
@@ -266,44 +304,63 @@ export class BoardReplica {
    * send it. A change refused now, or after a conflict is reapplied, returns
    * the reason.
    */
-  write(change: BoardChange): Promise<BoardWriteOutcome> {
-    const recordId = changeRecordId(change);
-    if (!RECORD_ID_PATTERN.test(recordId)) return Promise.resolve({ ok: false, error: `Invalid record ID ${recordId}` });
-    return this.serialize(async (): Promise<BoardWriteOutcome> => {
+  async write(change: BoardChange): Promise<BoardWriteOutcome> {
+    const [outcome] = await this.writeMany([change]);
+    return outcome;
+  }
+
+  /**
+   * Like [write] for several changes with one pull and one flush, which the
+   * relay sends in batches. Each change sees the ones before it, so a batch
+   * can create a card and then move it. Outcomes are in [changes] order.
+   */
+  writeMany(changes: BoardChange[]): Promise<BoardWriteOutcome[]> {
+    const queued: Array<{ change: BoardChange; outcome: BoardWriteOutcome; entry?: OutboxEntry }> = [];
+    return this.serialize(async (): Promise<BoardWriteOutcome[]> => {
       await this.pullLocked();
-      const { outcome, entry } = await this.queueLocked(change);
+      for (const change of changes) queued.push({ change, ...this.queueLocked(change) });
+      if (queued.some((item) => item.entry)) await this.flushLocked();
+      const refusal = this.refusal;
+      const outcomes = queued.map(({ outcome, entry }): BoardWriteOutcome => {
+        if (!entry) return outcome;
+        const failure = this.failures.get(entry.id);
+        if (failure) return { ok: false, error: failure };
+        const pending = this.outbox.some((item) => item.id === entry.id);
+        if (pending && refusal) {
+          // The relay is up but turned this write away. The agent learns that
+          // now instead of the change surfacing later, unexpectedly.
+          this.drop([entry]);
+          return { ok: false, error: `${refusal.text}. Nothing was saved; ${retryWhen(refusal)}.` };
+        }
+        return { ok: true, pending, value: this.view().get(entry.recordId) ?? (outcome.ok ? outcome.value : {}) };
+      });
       this.failures.clear();
-      if (outcome.ok && outcome.pending && entry && this.refusal) {
-        // The relay is up but turned this write away. The agent learns that
-        // now instead of the change surfacing later, unexpectedly.
-        this.drop([entry]);
-        return { ok: false, error: `${this.refusal}. Nothing was saved; try again in a minute.` };
-      }
-      return outcome;
-    }).catch((error: unknown): BoardWriteOutcome => {
+      return outcomes;
+    }).catch((error: unknown): BoardWriteOutcome[] => {
       if (error instanceof BoardStalledError) {
-        // The change may have reached the outbox before the stall. If so the
+        // A change may have reached the outbox before the stall. If so the
         // next sync sends it; otherwise nothing was saved.
-        const queued = this.outbox.some((entry) => entry.change === change);
-        return queued
-          ? { ok: true, pending: true, value: this.view().get(recordId) ?? {} }
-          : { ok: false, error: `${error.message}. Nothing was saved; try again.` };
+        return changes.map((change): BoardWriteOutcome => {
+          const entry = queued.find((item) => item.change === change)?.entry;
+          return entry && this.outbox.some((item) => item.id === entry.id)
+            ? { ok: true, pending: true, value: this.view().get(entry.recordId) ?? {} }
+            : { ok: false, error: `${error.message}. Nothing was saved; try again.` };
+        });
       }
-      return {
-        ok: false,
-        error: error instanceof BoardGoneError
-          ? "This board was turned off or replaced in the app, so it is no longer available on this computer."
-          : errorMessage(error),
-      };
+      const message = error instanceof BoardGoneError
+        ? "This board was turned off or replaced in the app, so it is no longer available on this computer."
+        : errorMessage(error);
+      return changes.map((): BoardWriteOutcome => ({ ok: false, error: message }));
     });
   }
 
   /**
-   * Checks [change] against this computer's view, queues it and flushes the
-   * outbox. The entry is returned while it is still queued.
+   * Checks [change] against this computer's view and queues it. The entry is
+   * returned when it was queued; the caller flushes.
    */
-  private async queueLocked(change: BoardChange): Promise<{ outcome: BoardWriteOutcome; entry?: OutboxEntry }> {
+  private queueLocked(change: BoardChange): { outcome: BoardWriteOutcome; entry?: OutboxEntry } {
     const recordId = changeRecordId(change);
+    if (!RECORD_ID_PATTERN.test(recordId)) return { outcome: { ok: false, error: `Invalid record ID ${recordId}` } };
     const view = this.view();
     const result = applyChange(view.get(recordId), change, this.config(view));
     if (!result.ok) return { outcome: result };
@@ -312,11 +369,7 @@ export class BoardReplica {
     const entry: OutboxEntry = { id: randomBytes(8).toString("hex"), recordId, queuedAt: Date.now(), change };
     this.outbox.push(entry);
     this.saveOutbox();
-    await this.flushLocked();
-    const failure = this.failures.get(entry.id);
-    if (failure) return { outcome: { ok: false, error: failure } };
-    const pending = this.outbox.some((queued) => queued.id === entry.id);
-    return { outcome: { ok: true, pending, value: this.view().get(recordId) ?? result.value }, ...(pending ? { entry } : {}) };
+    return { outcome: { ok: true, pending: true, value: result.value }, entry };
   }
 
   /**
@@ -347,9 +400,15 @@ export class BoardReplica {
         const cardId = view.has(cardRecordId(ownId))
           ? ownId
           : ticketCard(this.cards(view), [item.ref, item.url ?? ""], this.config(view))?.id ?? ownId;
-        const { outcome } = await this.queueLocked({ kind: "intake", cardId, itemId, item, at: Date.now() });
-        if (outcome.ok && outcome.pending) continue;
-        if (!outcome.ok) error = outcome.error;
+        const { outcome, entry } = this.queueLocked({ kind: "intake", cardId, itemId, item, at: Date.now() });
+        if (entry) {
+          await this.flushLocked();
+          // Still queued: claimed once it reaches the relay.
+          if (this.outbox.some((queued) => queued.id === entry.id)) continue;
+          error = this.failures.get(entry.id);
+        } else if (!outcome.ok) {
+          error = outcome.error;
+        }
       } else {
         error = parsed.error;
       }
@@ -448,7 +507,9 @@ export class BoardReplica {
   private goOffline(error: unknown, step: string, kind: "requests" | "writes"): void {
     if (this.online) console.warn(`[ProjectBoards] ${this.projectId}: relay unreachable while ${step}: ${errorMessage(error)}`);
     this.online = false;
-    this.refusal = error instanceof BoardUnavailableError ? `The relay is not taking board ${kind} now: ${error.message}` : null;
+    this.refusal = error instanceof BoardUnavailableError
+      ? { text: `The relay is not taking board ${kind} now: ${error.message}`, retryAfter: error.retryAfter }
+      : null;
   }
 
   /** A relay request succeeded. */
@@ -458,9 +519,13 @@ export class BoardReplica {
     this.refusal = null;
   }
 
-  /** Best effort: an unreachable relay leaves the cache as it was. */
-  private async pullLocked(): Promise<void> {
+  /**
+   * Best effort: an unreachable relay leaves the cache as it was. A pull
+   * within [pullFreshMs] is reused unless [force] is set, as after a conflict.
+   */
+  private async pullLocked(force = false): Promise<void> {
     if (!this.relay) return;
+    if (!force && this.online && Date.now() - this.pulledAt < this.pullFreshMs) return;
     try {
       this.at("pulling records");
       let list = await this.relay.list(this.seq);
@@ -486,6 +551,7 @@ export class BoardReplica {
         else console.warn(`[ProjectBoards] ${this.projectId}: could not open record ${record.id}`);
       }
       this.seq = Math.max(this.seq, list.seq);
+      this.pulledAt = Date.now();
       this.goOnline();
       this.saveCache();
     } catch (error: unknown) {
@@ -508,9 +574,10 @@ export class BoardReplica {
   }
 
   /**
-   * Sends queued writes one record at a time. Each record's queued changes
-   * are applied to the relay's current copy; a 409 pulls and applies them
-   * again, and a change that no longer fits is dropped with its reason.
+   * Sends queued writes, up to MAX_BATCH_WRITES records per request. Each
+   * record's queued changes are applied to the relay's current copy; a
+   * conflict pulls and applies them again, and a change that no longer fits
+   * is dropped with its reason.
    */
   private async flushLocked(): Promise<void> {
     if (!this.relay) return;
@@ -519,28 +586,48 @@ export class BoardReplica {
       this.scheduleRetry();
       return;
     }
-    const recordIds = [...new Set(this.outbox.map((entry) => entry.recordId))];
-    for (const recordId of recordIds) {
-      for (let attempt = 0; attempt < MAX_CONFLICT_RETRIES; attempt++) {
-        const done = await this.flushRecord(recordId);
-        if (done === "offline") {
-          this.scheduleRetry();
-          return;
-        }
-        if (done === "done") break;
-        await this.pullLocked();
-        if (!this.online) {
-          this.scheduleRetry();
-          return;
-        }
+    for (let attempt = 0; attempt < MAX_CONFLICT_RETRIES; attempt++) {
+      const sent = await this.sendOutbox();
+      if (sent === "offline") {
+        this.scheduleRetry();
+        return;
+      }
+      if (sent === "done") break;
+      await this.pullLocked(true);
+      if (!this.online) {
+        this.scheduleRetry();
+        return;
       }
     }
     if (this.outbox.length) this.scheduleRetry();
   }
 
-  private async flushRecord(recordId: string): Promise<"done" | "conflict" | "offline"> {
-    const relay = this.relay;
-    if (!relay) return "offline";
+  /** Sends every queued record once. "conflict" when any changed on the relay first. */
+  private async sendOutbox(): Promise<"done" | "conflict" | "offline"> {
+    const prepared = [...new Set(this.outbox.map((entry) => entry.recordId))]
+      .map((recordId) => this.prepare(recordId))
+      .filter((write): write is PreparedWrite => write !== null);
+    let conflict = false;
+    let next = 0;
+    while (next < prepared.length) {
+      const chunk = prepared.slice(next, next + MAX_BATCH_WRITES);
+      const sent = chunk.length > 1 && !this.batchUnsupported
+        ? await this.sendBatch(chunk)
+        : await this.sendOne(chunk[0]);
+      if (sent === "unsupported") continue;
+      if (sent === "offline") return "offline";
+      if (sent === "conflict") conflict = true;
+      next += sent === "one" ? 1 : chunk.length;
+    }
+    return conflict ? "conflict" : "done";
+  }
+
+  /**
+   * Applies [recordId]'s queued entries to the cached copy and seals the
+   * result. Null when nothing is left to send: every entry was dropped, or
+   * the record would not change.
+   */
+  private prepare(recordId: string): PreparedWrite | null {
     const base = this.records.get(recordId);
     const config = parseConfig(this.records.get(CONFIG_RECORD)?.value);
     let value = base?.value;
@@ -554,35 +641,94 @@ export class BoardReplica {
         this.drop([entry], result.error);
       }
     }
-    if (!applied.length || !value) return "done";
+    if (!applied.length || !value) return null;
     if (base && JSON.stringify(base.value) === JSON.stringify(value)) {
       this.drop(applied);
-      return "done";
+      return null;
     }
-    const plaintext = JSON.stringify(value);
     const problem = sealedSizeProblem(value);
     if (problem) {
       this.drop(applied, problem);
-      return "done";
+      return null;
     }
+    return { recordId, base, value, ciphertext: sealBoardRecord(this.boardKey, JSON.stringify(value)), applied };
+  }
+
+  /** The relay took [write]: cache it and clear its entries. */
+  private saved(write: PreparedWrite, version: number): void {
+    this.records.set(write.recordId, { version, value: write.value });
+    this.drop(write.applied);
+  }
+
+  /** Sends one record with a PUT, which every relay takes. "one" when it was settled either way. */
+  private async sendOne(write: PreparedWrite): Promise<"one" | "conflict" | "offline"> {
+    const relay = this.relay;
+    if (!relay) return "offline";
     try {
-      this.at(`sending ${recordId}`);
-      const saved = await relay.put(recordId, base?.version ?? 0, sealBoardRecord(this.boardKey, plaintext));
-      this.records.set(recordId, { version: saved.version, value });
+      this.at(`sending ${write.recordId}`);
+      const answer = await relay.put(write.recordId, write.base?.version ?? 0, write.ciphertext);
       this.goOnline();
-      this.drop(applied);
+      this.saved(write, answer.version);
       this.saveCache();
-      return "done";
+      return "one";
     } catch (error: unknown) {
       if (error instanceof BoardGoneError) throw error;
       if (error instanceof BoardConflictError) return "conflict";
       if (error instanceof BoardRejectedError) {
-        this.drop(applied, error.message);
-        return "done";
+        this.drop(write.applied, error.message);
+        return "one";
       }
-      this.goOffline(error, `sending ${recordId}`, "writes");
+      this.goOffline(error, `sending ${write.recordId}`, "writes");
       return "offline";
     }
+  }
+
+  /**
+   * Sends [writes] in one batch request. "unsupported" when the relay has no
+   * batch route; this replica then sends one record at a time.
+   */
+  private async sendBatch(writes: PreparedWrite[]): Promise<"done" | "conflict" | "offline" | "unsupported"> {
+    const relay = this.relay;
+    if (!relay) return "offline";
+    let results: RelayBatchResult[];
+    try {
+      this.at(`sending ${writes.length} records`);
+      results = await relay.putMany(writes.map((write) => ({
+        id: write.recordId,
+        expectedVersion: write.base?.version ?? 0,
+        ciphertext: write.ciphertext,
+      })));
+    } catch (error: unknown) {
+      if (error instanceof BoardGoneError) throw error;
+      if (error instanceof BoardBatchUnsupportedError) {
+        this.batchUnsupported = true;
+        return "unsupported";
+      }
+      if (error instanceof BoardRejectedError) {
+        for (const write of writes) this.drop(write.applied, error.message);
+        return "done";
+      }
+      this.goOffline(error, `sending ${writes.length} records`, "writes");
+      return "offline";
+    }
+    this.goOnline();
+    let conflict = false;
+    let refused: string | null = null;
+    for (const write of writes) {
+      const result = results.find((candidate) => candidate.id === write.recordId);
+      if (result?.status === "ok" && result.version) this.saved(write, result.version);
+      else if (result?.status === "full") this.drop(write.applied, "The board is full (5,000 records)");
+      else if (result?.status === "forbidden") this.drop(write.applied, "The relay refused the record");
+      else if (result?.status === "rate_limited" || result?.status === "storage_full") refused = result.status;
+      // A conflict, or no answer for this record: pull and try again.
+      else conflict = true;
+    }
+    this.saveCache();
+    if (refused) {
+      this.goOffline(new BoardUnavailableError(`the relay answered ${refused}`), `sending ${writes.length} records`, "writes");
+      return "offline";
+    }
+    return conflict ? "conflict" : "done";
   }
 
   /** Removes entries from the outbox, recording [error] for writers still waiting on them. */
@@ -636,6 +782,8 @@ export interface ProjectBoardStoreOptions {
   /** Shorter deadlines for tests: one relay request, and a stalled operation. */
   requestTimeoutMs?: number;
   stallMs?: number;
+  /** How long a pull stands in for a new one; see PULL_FRESH_MS. */
+  pullFreshMs?: number;
 }
 
 /** Every board granted to this computer, keyed by project. */
@@ -774,7 +922,7 @@ export class ProjectBoardStore {
     const keys = deriveBoardKeys(secret);
     const relay = new ProjectBoardRelay(this.relayBase, keys, this.options.fetch, this.options.requestTimeoutMs);
     const replica = new BoardReplica(projectId, grant.secret, keys,
-      path.join(this.boardsDir, projectId), relay, () => this.dropBoard(projectId), this.options.stallMs);
+      path.join(this.boardsDir, projectId), relay, () => this.dropBoard(projectId), this.options.stallMs, this.options.pullFreshMs);
     this.replicas.set(projectId, replica);
     return replica;
   }

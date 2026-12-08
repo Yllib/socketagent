@@ -120,6 +120,7 @@ serverTime}`.
 |---|---|---|
 | `GET /api/board/records?since=<seq>` | none | `200 {seq, records: [{id, version, seq, ciphertext}]}`: records whose `seq` is above `since`, in `seq` order. `seq` is the board's latest. A board never written answers `{seq: 0, records: []}` |
 | `PUT /api/board/records/<id>` | `{expectedVersion, ciphertext}` | `200 {version, seq}`. `409 {error:"conflict", version}` when `expectedVersion` isn't the record's version (0 for a new record) |
+| `POST /api/board/records` | `{writes: [{id, expectedVersion, ciphertext}]}`, 1 to 16 distinct IDs | `200 {seq, results: [{id, status, version?}]}`. Each write is applied in order like a PUT. `status` is `ok` with the new `version`, `conflict` with the current `version`, or `forbidden`, `full`, `rate_limited` or `storage_full` |
 | `DELETE /api/board` | none | `204`. Used when a board is rotated or turned off |
 
 - A deleted board is remembered. Every later request for it answers
@@ -135,8 +136,9 @@ serverTime}`.
   record it has an unsent edit for. The server's agent tool instead re-reads
   the card and applies the agent's change again on top.
 - The relay also answers `400` (`invalid_record_id`, `invalid_since`,
-  `invalid_body`), `429 rate_limited`, and `503 storage_full` when it holds
-  its cap of 100,000 boards. New boards are limited to 100 a day per /48.
+  `invalid_body`), `429 {error:"rate_limited", retryAfter}` with the
+  seconds until the window ends, and `503 storage_full` when it holds its cap
+  of 100,000 boards. New boards are limited to 100 a day per /48.
 - Test vector: for secret bytes `00..1f` the board ID is
   `wss17kbg38xaAvyhI4f73jAG7PdZhHkbrL0YmbFGB6M`.
 - `GET ?since=0` returns every record in one reply. A full board (5,000
@@ -144,13 +146,17 @@ serverTime}`.
   `more` flag is needed before boards get that large.
 - `seq` is a per-board counter that every write raises by one.
 - Limits: 64 KiB of decoded ciphertext per record, 5,000 records per board,
-  128 KiB request body. Over them: `413 {error:"too_large"}` or
+  128 KiB request body, 2 MiB for a batch. Over them: `413 {error:"too_large"}` or
   `409 {error:"full"}`.
 - Boards live in a `boards` folder inside the account vault's folder, on the
   same volume. The board routes answer `503 {error:"storage_unavailable"}`
   whenever the vault's routes would.
-- Rate limits like the vault's: per address before the signature check, then
-  per board and address after it.
+- Rate limits: 3,000 board requests an hour per address before the signature
+  check. After it, per board and address, 1,200 reads and 300 writes an hour.
+  A batch counts as one write. Every device behind one router shares an
+  address, so the server sends its outbox in batches, reuses a pull from the
+  last 15 seconds, and gives agents a `batch` action. A relay from before the
+  batch route answers it `404`; the server then sends one PUT per record.
 - A board doesn't require a subscription, the same as the vault.
 
 ### Who holds the secret

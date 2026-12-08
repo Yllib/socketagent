@@ -14,8 +14,20 @@ export class BoardConflictError extends Error {
 /** The relay refused a write outright: too large, board full, or a malformed request (400). */
 export class BoardRejectedError extends Error {}
 
-/** The relay answered but cannot take the request now: rate limited (429) or storage trouble (503). */
-export class BoardUnavailableError extends Error {}
+/**
+ * The relay answered but cannot take the request now: rate limited (429) or
+ * storage trouble (503). [retryAfter] is the seconds until a rate limit's
+ * window ends, when the relay says.
+ */
+export class BoardUnavailableError extends Error {
+  constructor(message: string, readonly retryAfter?: number) { super(message); }
+}
+
+/** The relay predates batch writes (POST /api/board/records). */
+export class BoardBatchUnsupportedError extends Error {}
+
+/** How many records one batch write may carry. */
+export const MAX_BATCH_WRITES = 16;
 
 const recordSchema = z.object({
   id: z.string(),
@@ -29,10 +41,21 @@ const errorSchema = z.object({
   error: z.string(),
   version: z.number().int().nonnegative().optional(),
   serverTime: z.number().optional(),
+  retryAfter: z.number().int().positive().optional(),
+});
+const batchSchema = z.object({
+  seq: z.number().int().positive().optional(),
+  results: z.array(z.object({
+    id: z.string(),
+    status: z.string(),
+    version: z.number().int().nonnegative().optional(),
+  })),
 });
 
 export type RelayBoardRecord = z.infer<typeof recordSchema>;
 export type RelayBoardList = z.infer<typeof listSchema>;
+/** One write's answer in a batch: ok with its new version, conflict with the current one, or why it was refused. */
+export type RelayBatchResult = z.infer<typeof batchSchema>["results"][number];
 
 export type BoardFetch = (url: string, init: {
   method: string;
@@ -85,6 +108,20 @@ export class ProjectBoardRelay {
     return putSchema.parse(await this.request("PUT", `/api/board/records/${id}`, "", body));
   }
 
+  /**
+   * Writes up to MAX_BATCH_WRITES sealed records in one request. Each is its
+   * own compare-and-swap; the results come back in order. Throws
+   * BoardBatchUnsupportedError when the relay has no batch route.
+   */
+  async putMany(writes: Array<{ id: string; expectedVersion: number; ciphertext: string }>): Promise<RelayBatchResult[]> {
+    try {
+      return batchSchema.parse(await this.request("POST", "/api/board/records", "", JSON.stringify({ writes }))).results;
+    } catch (error: unknown) {
+      if (error instanceof Error && /answered 404\b/.test(error.message)) throw new BoardBatchUnsupportedError(error.message);
+      throw error;
+    }
+  }
+
   private async request(method: string, path: string, query: string, body = "", retried = false): Promise<unknown> {
     const bytes = new Uint8Array(Buffer.from(body, "utf8"));
     const headers = signBoardRequest(this.keys, method, path, Date.now() + this.clockOffset, bytes);
@@ -109,7 +146,7 @@ export class ProjectBoardRelay {
     if (status === 413) throw new BoardRejectedError("The relay refused the record as too large");
     if (status === 409 && error?.error === "full") throw new BoardRejectedError("The board is full (5,000 records)");
     if (status === 400) throw new BoardRejectedError(`The relay refused the request: ${answer}`);
-    if (status === 429 || status === 503) throw new BoardUnavailableError(answer);
+    if (status === 429 || status === 503) throw new BoardUnavailableError(answer, error?.retryAfter);
     throw new Error(answer);
   }
 

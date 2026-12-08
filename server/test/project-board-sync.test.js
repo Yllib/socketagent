@@ -39,10 +39,11 @@ function boardKeys(boardSecret) {
  * One computer: its own data folder and store, all talking to [relay].
  * @param {FakeRelay} relay
  * @param {string} [dataDir]
- * @param {{ requestTimeoutMs?: number, stallMs?: number }} [timeouts]
+ * Every pull goes to the relay unless [timeouts] sets pullFreshMs.
+ * @param {{ requestTimeoutMs?: number, stallMs?: number, pullFreshMs?: number }} [timeouts]
  */
 function computer(relay, dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "socketagent-boards-")), timeouts = {}) {
-  return { dataDir, store: new ProjectBoardStore({ dataDir, relayUrl: RELAY_URL, fetch: relay.fetch, ...timeouts }) };
+  return { dataDir, store: new ProjectBoardStore({ dataDir, relayUrl: RELAY_URL, fetch: relay.fetch, pullFreshMs: 0, ...timeouts }) };
 }
 
 /** @param {string} title */
@@ -296,6 +297,79 @@ test("relay refusals reach the agent as tool errors and nothing is queued", asyn
   assert.match(invalid.error ?? "", /invalid_body/);
   assert.deepEqual(await a.store.board("p_app")?.sync(), { online: true, pending: 0 });
   assert.equal(relay.puts, 0);
+});
+
+test("a 429 tells the agent how long the relay's window has left", async () => {
+  const relay = new FakeRelay();
+  const writer = chat("Busy chat");
+  const a = computer(relay);
+  a.store.replaceGrants([grant("p_app", secret(), [writer])]);
+  relay.retryAfter = 1750;
+  relay.refusePuts.push(429);
+  const limited = await tool(a.store, writer, { action: "create", title: "One", status: "inbox" });
+  assert.match(limited.error ?? "", /again in about 30 minutes/);
+});
+
+test("a batch saves its changes in one relay request and reports each one", async () => {
+  const relay = new FakeRelay();
+  const s = secret();
+  const writer = chat("Sweep");
+  const a = computer(relay);
+  a.store.replaceGrants([grant("p_app", s, [writer])]);
+  const created = ok(await tool(a.store, writer, {
+    action: "batch",
+    changes: [
+      { action: "create", title: "One", status: "inbox" },
+      { action: "create", title: "", status: "inbox" },
+      { action: "create", title: "Two", status: "inbox" },
+      { action: "create", title: "Three", status: "inbox" },
+    ],
+  }));
+  assert.equal(created.saved, 3);
+  assert.equal(created.failed, 1);
+  const results = unknownArray(created.results).filter(isRecord);
+  assert.match(String(results[1].error), /create needs a title/);
+  assert.deepEqual(relay.requests, { list: 2, put: 0, batch: 1 });
+  const ids = [results[0], results[2], results[3]].map((result) => String(cardOf(result).id));
+
+  // A card another chat changed first is pulled and the move applied on top.
+  const other = chat("Other");
+  const b = computer(relay);
+  b.store.replaceGrants([grant("p_app", s, [other])]);
+  relay.beforeNextPut = async () => {
+    ok(await tool(b.store, other, { action: "update", card_id: ids[1], notes: "From the other chat" }));
+  };
+  const moved = ok(await tool(a.store, writer, {
+    action: "batch",
+    changes: ids.map((id) => ({ action: "move", card_id: id, status: "doing", why: "Starting" })),
+  }));
+  assert.equal(moved.saved, 3);
+  for (const id of ids) assert.equal(relayRecord(relay, s, `card.${id}`).status, "doing");
+  assert.equal(relayRecord(relay, s, `card.${ids[1]}`).notes, "From the other chat");
+});
+
+test("a relay without the batch route gets one PUT per record", async () => {
+  const relay = new FakeRelay();
+  relay.batchRoute = false;
+  const writer = chat("Old relay");
+  const a = computer(relay);
+  a.store.replaceGrants([grant("p_app", secret(), [writer])]);
+  const changes = [{ action: "create", title: "One", status: "inbox" }, { action: "create", title: "Two", status: "inbox" }];
+  assert.equal(ok(await tool(a.store, writer, { action: "batch", changes })).saved, 2);
+  assert.equal(ok(await tool(a.store, writer, { action: "batch", changes })).saved, 2);
+  assert.equal(relay.requests.batch, 1, "the 404 is remembered");
+  assert.equal(relay.requests.put, 4);
+});
+
+test("a recent pull stands in for the next one", async () => {
+  const relay = new FakeRelay();
+  const writer = chat("Busy chat");
+  const a = computer(relay, undefined, { pullFreshMs: 60_000 });
+  a.store.replaceGrants([grant("p_app", secret(), [writer])]);
+  ok(await tool(a.store, writer, { action: "create", title: "One", status: "inbox" }));
+  ok(await tool(a.store, writer, { action: "create", title: "Two", status: "inbox" }));
+  ok(await tool(a.store, writer, { action: "list" }));
+  assert.deepEqual(relay.requests, { list: 1, put: 2, batch: 0 });
 });
 
 test("a board the relay answers 410 for is dropped until a new secret arrives", async () => {

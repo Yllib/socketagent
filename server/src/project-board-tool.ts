@@ -23,6 +23,7 @@ import {
   WAITING_KINDS,
   waitingOnSchema,
   type BoardCard,
+  type BoardChange,
   type BoardConfig,
   type CardFieldChanges,
   type RecordValue,
@@ -44,6 +45,9 @@ export const PROJECT_BOARD_TOOL_DESCRIPTION =
   + "delete is for cards made by mistake; finished work moves to a done status. "
   + "The user answers asks in the app and sends the answers as one message to the chat that asked, starting \"Answers from the <board> board:\" and listing each card's ID, question and answer (Approved, Declined, Send it, Don't send, or the answer text). "
   + "That message is the user's answer in their words; act on each answer and move its card on. A card's reply field shows an answer that was sent. "
+  + "batch applies several create, update, move and delete changes in one call: put each in changes with the same fields as the single action. "
+  + "Use batch whenever you change more than one card; the relay limits how many requests a board takes an hour, and a batch costs about as much as one change. "
+  + "Each change is saved or refused on its own, and the result lists them in order. "
   + "propose_rules submits a full new set of statuses and rules with a why; the user approves or declines it in the app. "
   + "Status keys, kinds and the user's rules arrive in a <socketagent_project_board> block.";
 
@@ -52,8 +56,8 @@ const askInput = z.object({
   text: z.string().describe("The exact question for the user"),
 });
 
-export const PROJECT_BOARD_TOOL_INPUT = {
-  action: z.enum(["list", "get", "create", "update", "move", "delete", "propose_rules"]),
+/** Fields of a create, update, move or delete, alone or as one change in a batch. */
+const CARD_CHANGE_FIELDS = {
   card_id: z.string().optional().describe("Card ID for get, update, move and delete"),
   title: z.string().optional().describe("Short card title. Required for create"),
   status: z.string().optional().describe("Status key: the new card's status for create (default: the first status of kind new), the target for move, or a filter for list"),
@@ -70,6 +74,19 @@ export const PROJECT_BOARD_TOOL_INPUT = {
     label: z.string().optional(),
   })).max(20).nullable().optional().describe("Replaces the card's links"),
   why: z.string().optional().describe("One line: why the card moves (move), was created (create), or why the rules should change (propose_rules)"),
+};
+
+const CARD_CHANGE_ACTIONS = ["create", "update", "move", "delete"] as const;
+const MAX_BATCH_CHANGES = 50;
+
+const cardChangeSchema = z.object({ action: z.enum(CARD_CHANGE_ACTIONS), ...CARD_CHANGE_FIELDS });
+type CardChangeArgs = z.infer<typeof cardChangeSchema>;
+
+export const PROJECT_BOARD_TOOL_INPUT = {
+  action: z.enum(["list", "get", ...CARD_CHANGE_ACTIONS, "batch", "propose_rules"]),
+  ...CARD_CHANGE_FIELDS,
+  changes: z.array(cardChangeSchema).min(1).max(MAX_BATCH_CHANGES).optional()
+    .describe(`For batch: up to ${MAX_BATCH_CHANGES} create, update, move or delete changes, applied in order`),
   kind: z.enum(STATUS_KINDS).optional().describe("For list: only cards in statuses of this kind"),
   waiting_on_name: z.string().optional().describe("For list: only cards waiting on a name containing this text"),
   query: z.string().optional().describe("For list: only cards whose title, notes, ask or detail contain this text"),
@@ -181,7 +198,7 @@ function parsedOr<T extends z.ZodType>(schema: T, value: unknown, field: string)
  * Turns tool input into card field changes, validating each one that is
  * present. Images in detail are saved on this computer and linked.
  */
-async function fieldChanges(args: ProjectBoardToolArgs, sessionId: string): Promise<CardFieldChanges> {
+async function fieldChanges(args: Omit<CardChangeArgs, "action">, sessionId: string): Promise<CardFieldChanges> {
   const changes: CardFieldChanges = {};
   if (args.title !== undefined) changes.title = args.title.trim();
   if (args.notes !== undefined) changes.notes = args.notes;
@@ -214,14 +231,80 @@ async function fieldChanges(args: ProjectBoardToolArgs, sessionId: string): Prom
   return changes;
 }
 
-async function write(board: BoardReplica, change: Parameters<BoardReplica["write"]>[0], config: () => BoardConfig) {
-  const outcome = await board.write(change);
-  if (!outcome.ok) return textResult(`Not saved: ${outcome.error}`, true);
+/** Who is changing the board, and when. */
+interface ChangeContext {
+  board: BoardReplica;
+  sessionId: string;
+  by: string;
+  now: number;
+}
+
+/**
+ * Checks one create, update, move or delete against the board as this
+ * computer sees it and builds the change. A string is the reason it can't be made.
+ */
+async function buildChange(args: CardChangeArgs, { board, sessionId, by, now }: ChangeContext): Promise<BoardChange | string> {
+  try {
+    switch (args.action) {
+      case "create": {
+        const title = args.title?.trim();
+        if (!title) return "create needs a title.";
+        const current = board.config();
+        const status = args.status ?? current.statuses.find((candidate) => candidate.kind === "new")?.key ?? current.statuses[0].key;
+        const changes = await fieldChanges(args, sessionId);
+        const tickets = (changes.links ?? []).filter((link) => link.kind === "ticket").map((link) => link.ref);
+        const tracking = ticketCard(board.cards(), tickets, current);
+        if (tracking) {
+          return `Card ${tracking.id} ("${tracking.title}") already tracks this ticket. Update or move it instead of making another.`;
+        }
+        const id = newCardId();
+        const card: RecordValue = {
+          v: 1,
+          id,
+          title,
+          status,
+          notes: changes.notes ?? "",
+          ...(changes.detail ? { detail: changes.detail } : {}),
+          ...(changes.waitingOn ? { waitingOn: changes.waitingOn } : {}),
+          ...(changes.ask ? { ask: changes.ask } : {}),
+          links: changes.links ?? [],
+          history: [{ at: now, by, to: status, why: args.why?.trim() ?? "" }],
+          createdAt: now,
+          updatedAt: now,
+        };
+        return { kind: "create", card };
+      }
+      case "update": {
+        const changes = await fieldChanges(args, sessionId);
+        if (changes.title === "") return "A card needs a title; title cannot be empty.";
+        if (Object.keys(changes).length === 0) {
+          return "update needs at least one of title, notes, detail, waiting_on, ask or links. Use move to change the status.";
+        }
+        const cardId = requireCard(board, args.card_id).id;
+        return { kind: "update", cardId, changes, at: now };
+      }
+      case "move": {
+        if (!args.status) return "move needs status, the key of the status to move to.";
+        const why = args.why?.trim();
+        if (!why) return "move needs why: one line saying why the card moves.";
+        const card = requireCard(board, args.card_id);
+        const ask = args.ask ? parsedOr(askSchema, { ...args.ask, sessionId }, "ask") : undefined;
+        return { kind: "move", cardId: card.id, from: card.status, to: args.status, why, ...(ask ? { ask } : {}), by, at: now };
+      }
+      case "delete":
+        return { kind: "delete", cardId: requireCard(board, args.card_id).id, at: now };
+    }
+  } catch (error: unknown) {
+    return errorMessage(error);
+  }
+}
+
+/** What one card change did, as the tool reports it. */
+function changeResult(action: CardChangeArgs["action"], change: BoardChange, outcome: BoardWriteOutcome, config: BoardConfig) {
+  if (!outcome.ok) return { ok: false as const, error: `${action === "delete" ? "Not deleted" : "Not saved"}: ${outcome.error}` };
+  if (change.kind === "delete") return { ok: true as const, message: `Deleted card ${change.cardId}. ${writeMessage(outcome)}` };
   const card = parseCard(outcome.value);
-  return textResult({
-    message: writeMessage(outcome),
-    ...(card ? { card: cardSummary(card, config()) } : {}),
-  });
+  return { ok: true as const, message: writeMessage(outcome), ...(card ? { card: cardSummary(card, config) } : {}) };
 }
 
 /** Runs one ProjectBoard action for the chat in [ctx]. */
@@ -240,7 +323,7 @@ export async function handleProjectBoardTool(ctx: ProjectBoardToolContext, args:
     if (!board) return textResult("This chat's board is no longer granted to this computer.", true);
     const by = chatName(sessionId);
     const now = Date.now();
-    const config = () => board.config();
+    const context: ChangeContext = { board, sessionId, by, now };
 
     switch (args.action) {
       case "list": {
@@ -277,64 +360,32 @@ export async function handleProjectBoardTool(ctx: ProjectBoardToolContext, args:
         await bounded(board.sync());
         return textResult(cardInFull(requireCard(board, args.card_id), board.config()));
       }
-      case "create": {
-        const title = args.title?.trim();
-        if (!title) return textResult("create needs a title.", true);
-        await bounded(board.sync());
-        const current = board.config();
-        const status = args.status ?? current.statuses.find((candidate) => candidate.kind === "new")?.key ?? current.statuses[0].key;
-        const changes = await fieldChanges(args, sessionId);
-        const tickets = (changes.links ?? []).filter((link) => link.kind === "ticket").map((link) => link.ref);
-        const tracking = ticketCard(board.cards(), tickets, current);
-        if (tracking) {
-          return textResult(`Card ${tracking.id} ("${tracking.title}") already tracks this ticket. Update or move it instead of making another.`, true);
-        }
-        const id = newCardId();
-        const card: RecordValue = {
-          v: 1,
-          id,
-          title,
-          status,
-          notes: changes.notes ?? "",
-          ...(changes.detail ? { detail: changes.detail } : {}),
-          ...(changes.waitingOn ? { waitingOn: changes.waitingOn } : {}),
-          ...(changes.ask ? { ask: changes.ask } : {}),
-          links: changes.links ?? [],
-          history: [{ at: now, by, to: status, why: args.why?.trim() ?? "" }],
-          createdAt: now,
-          updatedAt: now,
-        };
-        return write(board, { kind: "create", card }, config);
-      }
-      case "update": {
-        const changes = await fieldChanges(args, sessionId);
-        if (changes.title === "") return textResult("A card needs a title; title cannot be empty.", true);
-        if (Object.keys(changes).length === 0) {
-          return textResult("update needs at least one of title, notes, detail, waiting_on, ask or links. Use move to change the status.", true);
-        }
-        await bounded(board.sync());
-        const cardId = requireCard(board, args.card_id).id;
-        return write(board, { kind: "update", cardId, changes, at: now }, config);
-      }
-      case "move": {
-        if (!args.status) return textResult("move needs status, the key of the status to move to.", true);
-        const why = args.why?.trim();
-        if (!why) return textResult("move needs why: one line saying why the card moves.", true);
-        await bounded(board.sync());
-        const card = requireCard(board, args.card_id);
-        const ask = args.ask ? parsedOr(askSchema, { ...args.ask, sessionId }, "ask") : undefined;
-        return write(board, {
-          kind: "move", cardId: card.id, from: card.status, to: args.status, why,
-          ...(ask ? { ask } : {}), by, at: now,
-        }, config);
-      }
+      case "create":
+      case "update":
+      case "move":
       case "delete": {
         await bounded(board.sync());
-        const cardId = requireCard(board, args.card_id).id;
-        const outcome = await board.write({ kind: "delete", cardId, at: now });
-        return outcome.ok
-          ? textResult({ message: `Deleted card ${cardId}. ${writeMessage(outcome)}` })
-          : textResult(`Not deleted: ${outcome.error}`, true);
+        const change = await buildChange({ ...args, action: args.action }, context);
+        if (typeof change === "string") return textResult(change, true);
+        const [outcome] = await board.writeMany([change]);
+        const { ok: _ok, ...result } = changeResult(args.action, change, outcome, board.config());
+        return "error" in result ? textResult(result.error, true) : textResult(result);
+      }
+      case "batch": {
+        if (!args.changes?.length) return textResult("batch needs changes: a list of create, update, move or delete changes.", true);
+        await bounded(board.sync());
+        const built: Array<{ item: CardChangeArgs; change: BoardChange | string }> = [];
+        for (const item of args.changes) built.push({ item, change: await buildChange(item, context) });
+        const valid = built.flatMap(({ change }) => typeof change === "string" ? [] : [change]);
+        const outcomes = valid.length ? await board.writeMany(valid) : [];
+        const current = board.config();
+        const results = built.map(({ item, change }) => {
+          const head = { action: item.action, ...(item.card_id ? { card_id: item.card_id } : {}) };
+          if (typeof change === "string") return { ...head, ok: false, error: change };
+          return { ...head, ...changeResult(item.action, change, outcomes[valid.indexOf(change)], current) };
+        });
+        const saved = results.filter((result) => result.ok).length;
+        return textResult({ saved, failed: results.length - saved, results }, saved === 0);
       }
       case "propose_rules": {
         const why = args.why?.trim();
@@ -387,6 +438,7 @@ export function buildBoardBlock(projectName: string, config: BoardConfig): strin
     "Keeping the board right:",
     "- Before making a card, list the board and update the card that already covers the work instead of making a second one.",
     "- When you start work in this project, check the cards that concern it, especially ones waiting on the user or on someone else.",
+    "- To change several cards, send one ProjectBoard batch call instead of one call per card. The relay limits how many requests a board takes an hour.",
     "- Move a card as soon as its work moves: to an active status while you work on it, to a waiting status after you send something, to a done status when it is finished or dropped. Give a one-line why.",
     "- A card in a status of kind other names who it is waiting on in waiting_on.",
     "- The user answers asks in the app and sends them as one message to the chat that asked, starting \"Answers from the <board> board:\". It lists each card's ID, the question and the answer: Approved, Declined, Send it, Don't send, or the answer text, sometimes with a note. That message is the user's answer to those cards, in their words. Do what each answer approves, then move each card on.",

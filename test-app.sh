@@ -37,6 +37,13 @@ if [[ -n "$unformatted" ]]; then
   exit 1
 fi
 
+# Session windows reach ChatProvider through a generated forwarder. A public
+# member it lacks would throw inside a window, so a stale copy stops the run.
+if ! (cd "$APP_DIR/tool/session_view" && dart run gen.dart --check); then
+  echo "Run: (cd $APP_DIR/tool/session_view && dart run gen.dart)" >&2
+  exit 1
+fi
+
 # The folder persists so .dart_tool stays warm. Source folders are replaced
 # whole so files deleted here do not linger there.
 "${WSL[@]}" -- mkdir -p /root/socketagent-app-test

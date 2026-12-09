@@ -1713,6 +1713,7 @@ function serverCapabilitiesPayload(
     codexGoals: { version: 1 },
     sessionMemory: { version: 1 },
     taskDismissals: { version: 1 },
+    sidePrompt: { version: 1 },
     claudeBackgroundTasks: { version: 1 },
     claudeAdditionalDirectories: { version: 1 },
     browserSessions: {
@@ -8114,6 +8115,28 @@ function createConnectionHandler(
         } else {
           sendJson({ type: "error", message: "No active session for auth code" });
         }
+        break;
+      }
+
+      case "side_prompt": {
+        // Runs through the same path as a delegated report, so the
+        // connection's open session and its stream stay where they are.
+        const sessionId = String(msg.sessionId || "");
+        const text = String(msg.text || "").trim();
+        const fail = (error: string): void => sendJson({
+          type: "side_prompt_ack", sessionId, messageId: String(msg.messageId || ""), ok: false, error,
+        });
+        if (!text || !getSession(sessionId)) {
+          fail("That session is not on this computer.");
+          break;
+        }
+        // A prompt the user typed is what clears a Stop, as with `prompt`.
+        unlockSessionForUserPrompt(sessionId);
+        runSessionReport(sessionId, text, `side-prompt:${msg.messageId || crypto.randomUUID()}`, "a message from an XR chat window")
+          .catch((error: unknown) => {
+            console.warn(`[SidePrompt] ${sessionId} failed: ${errorMessage(error)}`);
+            fail(errorMessage(error));
+          });
         break;
       }
 

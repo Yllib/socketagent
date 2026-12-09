@@ -241,6 +241,9 @@
           "$ref": "#/definitions/AbortAckServerMessage"
         },
         {
+          "$ref": "#/definitions/SidePromptAckServerMessage"
+        },
+        {
           "$ref": "#/definitions/CompactingServerMessage"
         },
         {
@@ -4203,6 +4206,17 @@
             "version"
           ]
         },
+        "sidePrompt": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "version"
+          ]
+        },
         "taskDismissals": {
           "type": "object",
           "properties": {
@@ -5491,6 +5505,35 @@
         "requestId",
         "sessionId",
         "stopped"
+      ]
+    },
+    "SidePromptAckServerMessage": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "side_prompt_ack"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean",
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "messageId",
+        "ok",
+        "error"
       ]
     },
     "CompactingServerMessage": {

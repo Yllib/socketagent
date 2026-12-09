@@ -1712,6 +1712,33 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "side_prompt"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "commandId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "messageId",
+            "sessionId",
+            "text",
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "interrupt"
             },
             "commandId": {

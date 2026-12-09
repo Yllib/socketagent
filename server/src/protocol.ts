@@ -563,6 +563,21 @@ export interface AbortMessage {
   requestId?: string;
 }
 
+/**
+ * Runs a prompt on any stored session without moving this connection's open
+ * session, for the app's extra XR chat windows. A `prompt` naming another
+ * session rebinds the connection, which would cut the open chat's stream.
+ * A running session takes it at its next safe point, like a mid-run message.
+ * A failure is answered with `side_prompt_ack`.
+ */
+export interface SidePromptMessage {
+  type: "side_prompt";
+  sessionId: string;
+  text: string;
+  /** Echoed in the ack so the app can match it. */
+  messageId: string;
+}
+
 export interface InterruptMessage {
   type: "interrupt";
 }
@@ -1695,6 +1710,7 @@ export type ClientMessage = { commandId?: string } & (
   | SessionTransferImportMessage
   | SessionTransferDiscardMessage
   | AbortMessage
+  | SidePromptMessage
   | InterruptMessage
   | SetTtsMessage
   | SetTtsEngineMessage
@@ -2585,6 +2601,10 @@ export interface ServerCapabilitiesMessage {
   codexGoals?: {
     version: number;
   };
+  /** Accepts side_prompt, for chats outside the connection's open session. */
+  sidePrompt?: {
+    version: number;
+  };
   /** Accepts dismiss_tasks and marks dismissed rows in todos. */
   taskDismissals?: {
     version: number;
@@ -2953,6 +2973,15 @@ export interface AbortAckServerMessage {
   stopped: boolean;
   alreadyStopped?: boolean;
   error?: string;
+}
+
+/** Sent when a `side_prompt` could not run. */
+export interface SidePromptAckServerMessage {
+  type: "side_prompt_ack";
+  sessionId: string;
+  messageId: string;
+  ok: false;
+  error: string;
 }
 
 export interface CompactingServerMessage {
@@ -4256,6 +4285,7 @@ export type ServerMessage =
   | SessionRunCompletedServerMessage
   | StatusServerMessage
   | AbortAckServerMessage
+  | SidePromptAckServerMessage
   | CompactingServerMessage
   | UploadChunkAckServerMessage
   | FileAvailableServerMessage

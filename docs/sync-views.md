@@ -123,7 +123,10 @@ this ignores the args and sends the whole value, and the app handles both.
   reconnect after the app restarts also gets only what changed.
 
 The app follows the open session: when it changes, it removes the old query
-and adds a new one in the next `view_set`. Older pages the user scrolls back
+and adds a new one in the next `view_set`. On Android XR it can hold more
+transcript queries, one per extra chat window (`SessionChat` in the app).
+Those windows send with `side_prompt`, which runs the prompt on its session
+without moving the connection's open session. Older pages the user scrolls back
 to still load through `load_more_history`.
 
 How the app shows a page during the migration: it rebuilds through the

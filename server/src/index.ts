@@ -1740,6 +1740,7 @@ function serverCapabilitiesPayload(
     sessionMemory: { version: 1 },
     taskDismissals: { version: 1 },
     sidePrompt: { version: 2 },
+    multiSession: { version: 1 },
     claudeBackgroundTasks: { version: 1 },
     claudeAdditionalDirectories: { version: 1 },
     browserSessions: {
@@ -4712,14 +4713,18 @@ function createConnectionHandler(
   let activeSession: Session | null = null;
   let activeSessionId: string | null = null;
   /**
-   * The session a settings message changes: the open one when it names none
-   * or names the open one, else that session if it runs here. `id` is the
-   * named session, for saving the setting when nothing runs.
+   * The session a request acts on: the one it names, else the connection's
+   * open one, so older apps that send no sessionId keep working. `session`
+   * is null when the named session is not running here; `id` is its ID
+   * either way, for saving a setting or tagging a reply.
    */
-  const settingsTarget = (sessionId: string | undefined): { session: Session | null; id: string } => {
-    const id = (sessionId ?? "").trim();
-    if (!id || (activeSession && sessionInstanceId(activeSession) === id)) return { session: activeSession, id: "" };
-    return { session: activeSessions.get(id) ?? null, id };
+  const sessionTarget = (sessionId: string | undefined): { session: Session | null; id: string } => {
+    const named = (sessionId ?? "").trim();
+    if (!named) {
+      return { session: activeSession, id: (activeSession && sessionInstanceId(activeSession)) || activeSessionId || "" };
+    }
+    if (activeSession && sessionInstanceId(activeSession) === named) return { session: activeSession, id: named };
+    return { session: activeSessions.get(named) ?? null, id: named };
   };
   let pendingTtsEnabled = false;
   let pendingTtsEngine: "system" | "kokoro_server" | "kokoro_device" = "system";
@@ -5782,24 +5787,28 @@ function createConnectionHandler(
       }
 
       case "codex_collaboration_modes": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const fallback = [{ id: "default", name: "Default" }];
-        if (!(activeSession instanceof CodexSession)) {
+        if (!(target instanceof CodexSession)) {
           sendJson({
+            sessionId: targetId,
             type: "codex_collaboration_modes",
             modes: fallback,
             currentMode: "default",
           });
           break;
         }
-        const codexSession = activeSession;
+        const codexSession = target;
         codexSession.listCodexCollaborationModes().then((modes) => {
           sendJson({
+            sessionId: targetId,
             type: "codex_collaboration_modes",
             modes: modes.length > 0 ? modes : fallback,
             currentMode: codexSession.getCodexCollaborationMode(),
           });
         }).catch((e: unknown) => {
           sendJson({
+            sessionId: targetId,
             type: "codex_collaboration_modes",
             modes: fallback,
             currentMode: codexSession.getCodexCollaborationMode(),
@@ -5810,11 +5819,13 @@ function createConnectionHandler(
       }
 
       case "set_codex_collaboration_mode": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const mode = String(msg.mode || "default").trim() || "default";
-        if (activeSession instanceof CodexSession) {
-          activeSession.setCodexCollaborationMode(mode);
+        if (target instanceof CodexSession) {
+          target.setCodexCollaborationMode(mode);
         }
         sendJson({
+          sessionId: targetId,
           type: "codex_collaboration_mode_changed",
           mode,
         });
@@ -5822,12 +5833,13 @@ function createConnectionHandler(
       }
 
       case "retract_queued_prompt": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const messageId = msg.messageId || "";
         let retracted = false;
-        if (activeSession instanceof CodexSession) {
-          retracted = activeSession.retractQueuedPrompt(messageId) !== null;
+        if (target instanceof CodexSession) {
+          retracted = target.retractQueuedPrompt(messageId) !== null;
         }
-        sendJson({ type: "queued_prompt_retracted", messageId, retracted });
+        sendJson({ sessionId: targetId, type: "queued_prompt_retracted", messageId, retracted });
         break;
       }
 
@@ -6116,6 +6128,7 @@ function createConnectionHandler(
         if (sessionInfo.lastUsage) {
           sendJson({
             type: "usage_restore",
+            sessionId: msg.sessionId,
             usage: sessionInfo.lastUsage,
           });
         }
@@ -8264,9 +8277,10 @@ function createConnectionHandler(
       }
 
       case "interrupt": {
-        if (activeSession) {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
+        if (target) {
           console.log(`Interrupting active session (graceful pause)`);
-          activeSession.interrupt();
+          target.interrupt();
         }
         break;
       }
@@ -8754,7 +8768,7 @@ function createConnectionHandler(
       case "set_effort": {
         const effort = msg.effort;
         if (['minimal', 'low', 'medium', 'high', 'max', 'xhigh', 'ultra'].includes(effort)) {
-          const { session: target, id: savedId } = settingsTarget(msg.sessionId);
+          const { session: target, id: savedId } = sessionTarget(msg.sessionId);
           if (target) {
             if (target instanceof CodexSession || target instanceof GeminiSession) target.setEffort(effort);
             else if (isClaudeEffort(effort)) target.setEffort(effort);
@@ -8768,31 +8782,34 @@ function createConnectionHandler(
       }
 
       case "set_codex_fast_mode": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const enabled = Boolean(msg.enabled);
-        if (activeSession instanceof CodexSession) {
-          activeSession.setCodexFastMode(enabled);
+        if (target instanceof CodexSession) {
+          target.setCodexFastMode(enabled);
         }
-        console.log(`Codex fast mode ${enabled ? "enabled" : "disabled"} (session ${activeSession ? 'active' : 'none'})`);
+        console.log(`Codex fast mode ${enabled ? "enabled" : "disabled"} (session ${target ? 'active' : 'none'})`);
         break;
       }
 
       case "set_claude_auto_compact": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const enabled = Boolean(msg.enabled);
-        if (activeSession && activeSession instanceof ClaudeSession) {
-          activeSession.setClaudeAutoCompact(enabled);
+        if (target && target instanceof ClaudeSession) {
+          target.setClaudeAutoCompact(enabled);
         }
-        console.log(`Claude auto-compact ${enabled ? "enabled" : "disabled"} (session ${activeSession ? 'active' : 'none'})`);
+        console.log(`Claude auto-compact ${enabled ? "enabled" : "disabled"} (session ${target ? 'active' : 'none'})`);
         break;
       }
 
       case "set_claude_auto_compact_window": {
-        if (!(activeSession instanceof ClaudeSession)) {
-          sendJson({ type: "error", message: "No active Claude session" });
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
+        if (!(target instanceof ClaudeSession)) {
+          sendJson({ sessionId: targetId, type: "error", message: "No active Claude session" });
           break;
         }
         try {
           if (msg.clearOverride === true) {
-            activeSession.setClaudeAutoCompactWindow(
+            target.setClaudeAutoCompactWindow(
               getClaudeAutoCompactWindow(),
               { clearOverride: true },
             );
@@ -8801,14 +8818,15 @@ function createConnectionHandler(
             if (window === null) {
               throw new Error("A session override requires a token window");
             }
-            activeSession.setClaudeAutoCompactWindow(window);
+            target.setClaudeAutoCompactWindow(window);
           }
           sendJson(sessionSettingsPayload(
-            activeSession,
-            activeSession.getSessionId() || activeSessionId || "",
+            target,
+            target.getSessionId() || targetId || "",
           ));
         } catch (e: unknown) {
           sendJson({
+            sessionId: targetId,
             type: "error",
             message: `Failed to update Claude auto-compact window: ${errorMessage(e) || String(e)}`,
           });
@@ -8819,7 +8837,7 @@ function createConnectionHandler(
       case "set_thinking": {
         const thinking = msg.thinking;
         if (thinking && ['adaptive', 'enabled', 'disabled'].includes(thinking.type)) {
-          const { session: target, id: savedId } = settingsTarget(msg.sessionId);
+          const { session: target, id: savedId } = sessionTarget(msg.sessionId);
           if (target) {
             target.setThinking(thinking);
           } else if (savedId && getSession(savedId)) {
@@ -8893,33 +8911,36 @@ function createConnectionHandler(
       }
 
       case "stop_task": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const taskId = msg.taskId;
-        console.log(`[stop_task] received: taskId=${taskId} activeSession=${!!activeSession}`);
-        if (activeSession && taskId) {
-          activeSession.stopTask(taskId).catch((e: unknown) => console.error(`[stop_task] error: ${e}`));
+        console.log(`[stop_task] received: taskId=${taskId} target=${!!target}`);
+        if (target && taskId) {
+          target.stopTask(taskId).catch((e: unknown) => console.error(`[stop_task] error: ${e}`));
         }
         break;
       }
 
       case "background_task": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const toolUseId = msg.toolUseId;
-        if (!(activeSession instanceof ClaudeSession) || !toolUseId) {
-          sendJson({ type: "error", message: "Only a running Claude command can move to the background" });
+        if (!(target instanceof ClaudeSession) || !toolUseId) {
+          sendJson({ sessionId: targetId, type: "error", message: "Only a running Claude command can move to the background" });
           break;
         }
-        activeSession.backgroundTask(toolUseId).then((moved) => {
-          if (!moved) sendJson({ type: "error", message: "That command already finished" });
+        target.backgroundTask(toolUseId).then((moved) => {
+          if (!moved) sendJson({ sessionId: targetId, type: "error", message: "That command already finished" });
         }).catch((e: unknown) => {
-          sendJson({ type: "error", message: `Could not move it to the background: ${errorMessage(e)}` });
+          sendJson({ sessionId: targetId, type: "error", message: `Could not move it to the background: ${errorMessage(e)}` });
         });
         break;
       }
 
       case "stop_monitor": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const monitorTaskId = msg.taskId;
-        console.log(`[stop_monitor] received: taskId=${monitorTaskId} activeSession=${!!activeSession}`);
-        if (activeSession && monitorTaskId) {
-          activeSession.stopMonitoring(monitorTaskId);
+        console.log(`[stop_monitor] received: taskId=${monitorTaskId} target=${!!target}`);
+        if (target && monitorTaskId) {
+          target.stopMonitoring(monitorTaskId);
         }
         break;
       }
@@ -8957,7 +8978,7 @@ function createConnectionHandler(
 
       case "set_permission_mode": {
         const mode = msg.mode;
-        const { session: target, id: savedId } = settingsTarget(msg.sessionId);
+        const { session: target, id: savedId } = sessionTarget(msg.sessionId);
         if (target && mode) {
           target.setPermissionMode(mode).catch((e: unknown) => {
             console.error(`[set_permission_mode] error: ${e}`);
@@ -8972,20 +8993,21 @@ function createConnectionHandler(
       }
 
       case "skills_list": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         console.log(`[skills_list] Handler entered`);
         try {
           let projectCwd: string | undefined;
-          if (activeSession) {
-            projectCwd = activeSession.getCwd?.();
+          if (target) {
+            projectCwd = target.getCwd?.();
           }
           if (!projectCwd) projectCwd = getDefaultCwd();
           console.log(`[skills_list] Scanning skills in ${projectCwd}...`);
           const skills = listSkills(projectCwd);
           console.log(`[skills_list] Found ${skills.length} skills, sending response`);
-          sendJson({ type: "skills_list", skills, projectCwd, codexSlashCommands: CODEX_NATIVE_SLASH_COMMANDS });
+          sendJson({ sessionId: targetId, type: "skills_list", skills, projectCwd, codexSlashCommands: CODEX_NATIVE_SLASH_COMMANDS });
         } catch (e: unknown) {
           console.error(`[skills_list] Error: ${errorMessage(e) || e}`);
-          sendJson({ type: "skills_list", skills: [], projectCwd: "", codexSlashCommands: CODEX_NATIVE_SLASH_COMMANDS, error: errorMessage(e) || String(e) });
+          sendJson({ sessionId: targetId, type: "skills_list", skills: [], projectCwd: "", codexSlashCommands: CODEX_NATIVE_SLASH_COMMANDS, error: errorMessage(e) || String(e) });
         }
         break;
       }
@@ -9441,24 +9463,26 @@ function createConnectionHandler(
       }
 
       case "mcp_status": {
-        if (activeSession) {
-          activeSession.mcpServerStatus().then(status => {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
+        if (target) {
+          target.mcpServerStatus().then(status => {
             const message: ServerMessage = { type: "mcp_status", servers: status || [] };
-            sendJson({ ...message });
+            sendJson({ sessionId: targetId, ...message });
           }).catch((e: unknown) => {
-            sendJson({ type: "error", message: `Failed to get MCP status: ${errorMessage(e) || e}` });
+            sendJson({ sessionId: targetId, type: "error", message: `Failed to get MCP status: ${errorMessage(e) || e}` });
           });
         }
         break;
       }
 
       case "get_context_usage": {
-        if (activeSession instanceof CodexSession) {
-          const usage = activeSession.lastUsage;
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
+        if (target instanceof CodexSession) {
+          const usage = target.lastUsage;
           if (usage) {
             sendJson({
               type: "context_usage",
-              sessionId: activeSession.getSessionId() || activeSessionId || "",
+              sessionId: target.getSessionId() || targetId || "",
               totalTokens: usage.inputTokens + usage.cacheReadTokens + usage.cacheCreateTokens,
               maxTokens: usage.contextWindow,
               remainingTokens: Math.max(0, usage.contextWindow - usage.inputTokens - usage.cacheReadTokens - usage.cacheCreateTokens),
@@ -9469,12 +9493,12 @@ function createConnectionHandler(
           }
           break;
         }
-        if (activeSession instanceof ClaudeSession && activeSession.isRunning) {
-          activeSession.getContextUsage().then((ctx) => {
+        if (target instanceof ClaudeSession && target.isRunning) {
+          target.getContextUsage().then((ctx) => {
             if (ctx) {
               sendJson({
                 type: "context_usage",
-                sessionId: activeSessionId || "",
+                sessionId: targetId || "",
                 ...ctx,
               });
             }
@@ -9566,8 +9590,9 @@ function createConnectionHandler(
       }
 
       case "consume_codex_reset": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const { requestId, idempotencyKey, sessionId, confirmed } = msg;
-        const session = activeSession;
+        const session = target;
         try {
           if (confirmed !== true || typeof requestId !== "string" || !requestId ||
               typeof idempotencyKey !== "string" || !idempotencyKey.trim() || idempotencyKey.length > 128) {
@@ -9589,12 +9614,13 @@ function createConnectionHandler(
       }
 
       case "get_claude_usage": {
-        const sid = activeSession?.getSessionId?.() || activeSessionId || "";
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
+        const sid = target?.getSessionId?.() || targetId || "";
         let live: unknown = null;
         let error: string | undefined;
-        if (activeSession instanceof ClaudeSession) {
+        if (target instanceof ClaudeSession) {
           try {
-            live = await activeSession.getPlanUsage();
+            live = await target.getPlanUsage();
           } catch (e: unknown) {
             error = errorMessage(e) || String(e);
           }
@@ -9613,9 +9639,10 @@ function createConnectionHandler(
       }
 
       case "get_gemini_usage": {
-        const sid = activeSession?.getSessionId?.() || activeSessionId || "";
-        const activeModel = activeSession instanceof GeminiSession
-          ? (activeSession.sessionModel ?? getSession(sid)?.agentSettings?.model)
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
+        const sid = target?.getSessionId?.() || targetId || "";
+        const activeModel = target instanceof GeminiSession
+          ? (target.sessionModel ?? getSession(sid)?.agentSettings?.model)
           : getSession(sid)?.agentSettings?.model;
         let live: GeminiAccountUsage | null = null;
         let error: string | undefined;
@@ -9636,10 +9663,11 @@ function createConnectionHandler(
       }
 
       case "get_codex_status": {
-        if (activeSession instanceof CodexSession) {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
+        if (target instanceof CodexSession) {
           try {
-            const threadId = activeSession.getSessionId() || activeSessionId || "";
-            const result = await activeSession.buildStatusResult(threadId);
+            const threadId = target.getSessionId() || targetId || "";
+            const result = await target.buildStatusResult(threadId);
             sendJson({
               type: "codex_status",
               sessionId: threadId,
@@ -9649,7 +9677,7 @@ function createConnectionHandler(
           } catch (e: unknown) {
             sendJson({
               type: "codex_status",
-              sessionId: activeSession.getSessionId() || activeSessionId || "",
+              sessionId: target.getSessionId() || targetId || "",
               error: errorMessage(e) || String(e),
             });
           }
@@ -9689,65 +9717,69 @@ function createConnectionHandler(
       }
 
       case "mcp_reconnect": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const serverName = msg.serverName;
-        if (activeSession && serverName) {
-          activeSession.reconnectMcpServer(serverName).then(result => {
-            sendJson({ type: "mcp_reconnect_result", serverName, success: true });
+        if (target && serverName) {
+          target.reconnectMcpServer(serverName).then(result => {
+            sendJson({ sessionId: targetId, type: "mcp_reconnect_result", serverName, success: true });
           }).catch((e: unknown) => {
-            sendJson({ type: "error", message: `Failed to reconnect ${serverName}: ${errorMessage(e) || e}` });
+            sendJson({ sessionId: targetId, type: "error", message: `Failed to reconnect ${serverName}: ${errorMessage(e) || e}` });
           });
         }
         break;
       }
 
       case "mcp_login": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const serverName = msg.serverName;
-        if (activeSession && serverName) {
+        if (target && serverName) {
           // Success arrives later as mcp_login_started, then mcp_login_result.
-          activeSession.loginMcpServer(serverName).catch((e: unknown) => {
+          target.loginMcpServer(serverName).catch((e: unknown) => {
             const result: ServerMessage = {
               type: "mcp_login_result", serverName, success: false, error: errorMessage(e) || String(e),
             };
-            sendJson({ ...result });
+            sendJson({ sessionId: targetId, ...result });
           });
         }
         break;
       }
 
       case "mcp_toggle": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const serverName = msg.serverName;
         const enabled = msg.enabled;
-        if (activeSession && serverName) {
-          activeSession.toggleMcpServer(serverName, enabled).then(() => {
-            sendJson({ type: "mcp_toggle_result", serverName, enabled });
+        if (target && serverName) {
+          target.toggleMcpServer(serverName, enabled).then(() => {
+            sendJson({ sessionId: targetId, type: "mcp_toggle_result", serverName, enabled });
           }).catch((e: unknown) => {
-            sendJson({ type: "error", message: `Failed to toggle ${serverName}: ${errorMessage(e) || e}` });
+            sendJson({ sessionId: targetId, type: "error", message: `Failed to toggle ${serverName}: ${errorMessage(e) || e}` });
           });
         }
         break;
       }
 
       case "rewind": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const uuid = msg.userMessageUuid;
         const dryRun = msg.dryRun === true;
-        if (!activeSession) {
-          sendJson({ type: "rewind_result", uuid, dryRun, success: false, error: "No active session" });
-        } else if (activeSession instanceof CodexSession) {
+        if (!target) {
+          sendJson({ sessionId: targetId, type: "rewind_result", uuid, dryRun, success: false, error: "No active session" });
+        } else if (target instanceof CodexSession) {
           const detail = "Codex App Server rollback is turn-level and does not restore workspace files for a message UUID.";
-          sendJson({ type: "rewind_result", uuid, dryRun, success: false, error: detail });
+          sendJson({ sessionId: targetId, type: "rewind_result", uuid, dryRun, success: false, error: detail });
         } else if (!uuid) {
-          sendJson({ type: "rewind_result", uuid, dryRun, success: false, error: "No message UUID" });
-        } else if (!activeSession.isRunning) {
-          sendJson({ type: "rewind_result", uuid, dryRun, success: false, error: "No active query — file-only rewind requires a running conversation. Use rewind_conversation to rewind when idle." });
+          sendJson({ sessionId: targetId, type: "rewind_result", uuid, dryRun, success: false, error: "No message UUID" });
+        } else if (!target.isRunning) {
+          sendJson({ sessionId: targetId, type: "rewind_result", uuid, dryRun, success: false, error: "No active query — file-only rewind requires a running conversation. Use rewind_conversation to rewind when idle." });
         } else {
-          activeSession.rewindFiles(uuid, dryRun).then(result => {
+          target.rewindFiles(uuid, dryRun).then(result => {
             if (!result) {
-              sendJson({ type: "rewind_result", uuid, dryRun, success: false, error: "No file checkpoint found at this message" });
+              sendJson({ sessionId: targetId, type: "rewind_result", uuid, dryRun, success: false, error: "No file checkpoint found at this message" });
             } else {
-              sendJson({ type: "rewind_result", uuid, dryRun, success: true, ...result });
+              sendJson({ sessionId: targetId, type: "rewind_result", uuid, dryRun, success: true, ...result });
             }
           }).catch((e: unknown) => {
-            sendJson({ type: "rewind_result", uuid, dryRun, success: false, error: errorMessage(e) || String(e) });
+            sendJson({ sessionId: targetId, type: "rewind_result", uuid, dryRun, success: false, error: errorMessage(e) || String(e) });
           });
         }
         break;
@@ -9905,17 +9937,17 @@ function createConnectionHandler(
           break;
         }
         if (!branchUuid) {
-          sendJson({ type: "branch_result", success: false, originalSessionId: sourceId, branchPointUuid: "", error: "No branch point UUID" });
+          sendJson({ type: "branch_result", success: false, sessionId: sourceId, originalSessionId: sourceId, branchPointUuid: "", error: "No branch point UUID" });
           break;
         }
         const sessionInfo = getSession(sourceId);
         if (!sessionInfo) {
-          sendJson({ type: "branch_result", success: false, originalSessionId: sourceId, branchPointUuid: branchUuid, error: "Session not found" });
+          sendJson({ type: "branch_result", success: false, sessionId: sourceId, originalSessionId: sourceId, branchPointUuid: branchUuid, error: "Session not found" });
           break;
         }
         if (sessionInfo.backend === "codex") {
           const detail = "Codex App Server currently exposes full thread fork and turn-count rollback, but not a safe branch-at-message operation.";
-          sendJson({ type: "branch_result", success: false, originalSessionId: sourceId, branchPointUuid: branchUuid, error: detail });
+          sendJson({ type: "branch_result", success: false, sessionId: sourceId, originalSessionId: sourceId, branchPointUuid: branchUuid, error: detail });
           break;
         }
 
@@ -9965,6 +9997,7 @@ function createConnectionHandler(
           sendJson({
             type: "branch_result",
             success: true,
+            sessionId: sourceId,
             originalSessionId: sourceId,
             newSessionId,
             branchPointUuid: branchUuid,
@@ -9992,7 +10025,7 @@ function createConnectionHandler(
           console.log(`Branched session ${sourceId} at message ${branchUuid} → new session ${newSessionId}`);
         } catch (e: unknown) {
           console.error(`[Branch] Failed: ${errorMessage(e) || e}`);
-          sendJson({ type: "branch_result", success: false, originalSessionId: sourceId, branchPointUuid: branchUuid, error: errorMessage(e) || String(e) });
+          sendJson({ type: "branch_result", success: false, sessionId: sourceId, originalSessionId: sourceId, branchPointUuid: branchUuid, error: errorMessage(e) || String(e) });
         }
         break;
       }

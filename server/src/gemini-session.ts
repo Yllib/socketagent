@@ -727,6 +727,9 @@ export class GeminiSession {
       });
       return;
     }
+    // An error from a session belongs to that session's chat, so the app
+    // can show it in the right window when several chats are open.
+    if (msg.type === "error" && !msg.sessionId && this.sessionId) msg = { ...msg, sessionId: this.sessionId };
     if (msg.type === "question") this.onQuestionAsked?.(msg);
     if (msg.type === "error") {
       try {

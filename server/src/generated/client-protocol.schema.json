@@ -62,6 +62,9 @@
             "messageId": {
               "type": "string"
             },
+            "sessionId": {
+              "type": "string"
+            },
             "commandId": {
               "type": "string"
             }
@@ -1179,6 +1182,9 @@
               "type": "string",
               "const": "codex_collaboration_modes"
             },
+            "sessionId": {
+              "type": "string"
+            },
             "commandId": {
               "type": "string"
             }
@@ -1195,6 +1201,9 @@
               "const": "set_codex_collaboration_mode"
             },
             "mode": {
+              "type": "string"
+            },
+            "sessionId": {
               "type": "string"
             },
             "commandId": {
@@ -1741,6 +1750,9 @@
               "type": "string",
               "const": "interrupt"
             },
+            "sessionId": {
+              "type": "string"
+            },
             "commandId": {
               "type": "string"
             }
@@ -1864,6 +1876,9 @@
             "enabled": {
               "type": "boolean"
             },
+            "sessionId": {
+              "type": "string"
+            },
             "commandId": {
               "type": "string"
             }
@@ -1882,6 +1897,9 @@
             },
             "enabled": {
               "type": "boolean"
+            },
+            "sessionId": {
+              "type": "string"
             },
             "commandId": {
               "type": "string"
@@ -1904,6 +1922,9 @@
             },
             "clearOverride": {
               "type": "boolean"
+            },
+            "sessionId": {
+              "type": "string"
             },
             "commandId": {
               "type": "string"
@@ -2064,6 +2085,9 @@
             "taskId": {
               "type": "string"
             },
+            "sessionId": {
+              "type": "string"
+            },
             "commandId": {
               "type": "string"
             }
@@ -2083,6 +2107,9 @@
             "toolUseId": {
               "type": "string"
             },
+            "sessionId": {
+              "type": "string"
+            },
             "commandId": {
               "type": "string"
             }
@@ -2100,6 +2127,9 @@
               "const": "stop_monitor"
             },
             "taskId": {
+              "type": "string"
+            },
+            "sessionId": {
               "type": "string"
             },
             "commandId": {
@@ -2180,6 +2210,9 @@
               "type": "string",
               "const": "mcp_status"
             },
+            "sessionId": {
+              "type": "string"
+            },
             "commandId": {
               "type": "string"
             }
@@ -2194,6 +2227,9 @@
             "type": {
               "type": "string",
               "const": "get_context_usage"
+            },
+            "sessionId": {
+              "type": "string"
             },
             "commandId": {
               "type": "string"
@@ -2257,6 +2293,9 @@
             "serverName": {
               "type": "string"
             },
+            "sessionId": {
+              "type": "string"
+            },
             "commandId": {
               "type": "string"
             }
@@ -2279,6 +2318,9 @@
             "enabled": {
               "type": "boolean"
             },
+            "sessionId": {
+              "type": "string"
+            },
             "commandId": {
               "type": "string"
             }
@@ -2297,6 +2339,9 @@
               "const": "mcp_login"
             },
             "serverName": {
+              "type": "string"
+            },
+            "sessionId": {
               "type": "string"
             },
             "commandId": {
@@ -2320,6 +2365,9 @@
             },
             "dryRun": {
               "type": "boolean"
+            },
+            "sessionId": {
+              "type": "string"
             },
             "commandId": {
               "type": "string"
@@ -4591,6 +4639,9 @@
               "type": "string",
               "const": "get_codex_status"
             },
+            "sessionId": {
+              "type": "string"
+            },
             "commandId": {
               "type": "string"
             }
@@ -4606,6 +4657,9 @@
               "type": "string",
               "const": "get_claude_usage"
             },
+            "sessionId": {
+              "type": "string"
+            },
             "commandId": {
               "type": "string"
             }
@@ -4620,6 +4674,9 @@
             "type": {
               "type": "string",
               "const": "get_gemini_usage"
+            },
+            "sessionId": {
+              "type": "string"
             },
             "commandId": {
               "type": "string"
@@ -4738,6 +4795,9 @@
             "type": {
               "type": "string",
               "const": "skills_list"
+            },
+            "sessionId": {
+              "type": "string"
             },
             "commandId": {
               "type": "string"

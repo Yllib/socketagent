@@ -4217,6 +4217,17 @@
             "version"
           ]
         },
+        "multiSession": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "version"
+          ]
+        },
         "taskDismissals": {
           "type": "object",
           "properties": {
@@ -7813,6 +7824,9 @@
         },
         "success": {
           "type": "boolean"
+        },
+        "sessionId": {
+          "type": "string"
         },
         "originalSessionId": {
           "type": "string"

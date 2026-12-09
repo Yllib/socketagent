@@ -157,6 +157,8 @@ export interface CodexRealtimeListVoicesMessage {
 export interface RetractQueuedPromptMessage {
   type: "retract_queued_prompt";
   messageId: string;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface AnswerMessage {
@@ -580,6 +582,8 @@ export interface SidePromptMessage {
 
 export interface InterruptMessage {
   type: "interrupt";
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface SetTtsMessage {
@@ -851,11 +855,15 @@ export interface CodexRollbackThreadMessage {
 
 export interface CodexCollaborationModesMessage {
   type: "codex_collaboration_modes";
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface SetCodexCollaborationModeMessage {
   type: "set_codex_collaboration_mode";
   mode: string;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface ArchiveSessionMessage {
@@ -1135,11 +1143,15 @@ export interface SetEffortMessage {
 export interface SetCodexFastModeMessage {
   type: "set_codex_fast_mode";
   enabled: boolean;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface SetClaudeAutoCompactMessage {
   type: "set_claude_auto_compact";
   enabled: boolean;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface SetClaudeAutoCompactWindowMessage {
@@ -1148,6 +1160,8 @@ export interface SetClaudeAutoCompactWindowMessage {
   window?: number;
   /** Remove the session override and inherit the server setting. */
   clearOverride?: boolean;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface SetThinkingMessage {
@@ -1217,6 +1231,8 @@ export interface InitialSessionSettings extends AgentSessionSettings {
 export interface StopTaskMessage {
   type: "stop_task";
   taskId: string;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 /** Moves a running Claude Bash command or subagent to the background, like
@@ -1224,11 +1240,15 @@ export interface StopTaskMessage {
 export interface BackgroundTaskMessage {
   type: "background_task";
   toolUseId: string;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface StopMonitorMessage {
   type: "stop_monitor";
   taskId: string;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface ForkSessionMessage {
@@ -1265,10 +1285,14 @@ export interface TranscriptHeader {
 
 export interface McpStatusRequestMessage {
   type: "mcp_status";
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface GetContextUsageMessage {
   type: "get_context_usage";
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 /** Requests the stored full output of one command. */
@@ -1287,24 +1311,32 @@ export interface GetSdkEventHistoryMessage {
 export interface McpReconnectMessage {
   type: "mcp_reconnect";
   serverName: string;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface McpToggleMessage {
   type: "mcp_toggle";
   serverName: string;
   enabled: boolean;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 /** Starts an OAuth sign-in for an MCP server whose mcp_status entry sets signIn. */
 export interface McpLoginMessage {
   type: "mcp_login";
   serverName: string;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface RewindMessage {
   type: "rewind";
   userMessageUuid: string;
   dryRun?: boolean;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
 }
 
 export interface RewindConversationMessage {
@@ -1841,16 +1873,16 @@ export type ClientMessage = { commandId?: string } & (
   | { type: "version_check" }
   | { type: "force_update"; forceRestart?: boolean }
   | { type: "get_status_sync" }
-  | { type: "get_codex_status" }
-  | { type: "get_claude_usage" }
-  | { type: "get_gemini_usage" }
+  | { type: "get_codex_status"; sessionId?: string }
+  | { type: "get_claude_usage"; sessionId?: string }
+  | { type: "get_gemini_usage"; sessionId?: string }
   | { type: "consume_codex_reset"; sessionId: string; requestId: string; idempotencyKey: string; confirmed: boolean }
   | { type: "get_recent_cwds" }
   /** Reruns a limited Windows install's setup as administrator. Needs windowsSetupElevationVersion. */
   | { type: "rerun_windows_setup_elevated"; requestId: string }
   | { type: "add_recent_cwd"; cwd: string }
   | { type: "remove_recent_cwd"; cwd: string }
-  | { type: "skills_list" }
+  | { type: "skills_list"; sessionId?: string }
   | { type: "codex_slash_command"; name: string; args?: string; sessionId?: string }
   | CodexGoalGetMessage
   | CodexGoalSetMessage
@@ -2626,6 +2658,14 @@ export interface ServerCapabilitiesMessage {
    * sessionId, and transcript views carry a `header` in their meta.
    */
   sidePrompt?: {
+    version: number;
+  };
+  /**
+   * Many chats on one connection. Session requests (settings, interrupt,
+   * stop_task, mcp_*, usage, rewind and the rest) act on the sessionId they
+   * name, and session replies and errors carry the sessionId they belong to.
+   */
+  multiSession?: {
     version: number;
   };
   /** Accepts dismiss_tasks and marks dismissed rows in todos. */
@@ -3648,6 +3688,8 @@ export interface RewindConversationResultServerMessage {
 export interface BranchResultServerMessage {
   type: "branch_result";
   success: boolean;
+  /** The session branched from, for routing to its chat. Same as originalSessionId. */
+  sessionId?: string;
   originalSessionId: string;
   newSessionId?: string;
   branchPointUuid: string;

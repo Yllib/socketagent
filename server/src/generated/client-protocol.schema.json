@@ -1842,6 +1842,9 @@
                 "ultra"
               ]
             },
+            "sessionId": {
+              "type": "string"
+            },
             "commandId": {
               "type": "string"
             }
@@ -1916,6 +1919,9 @@
             "type": {
               "type": "string",
               "const": "set_thinking"
+            },
+            "sessionId": {
+              "type": "string"
             },
             "thinking": {
               "anyOf": [
@@ -2153,6 +2159,9 @@
               "const": "set_permission_mode"
             },
             "mode": {
+              "type": "string"
+            },
+            "sessionId": {
               "type": "string"
             },
             "commandId": {

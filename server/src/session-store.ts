@@ -239,6 +239,18 @@ function writeStore(
   flushSessionStore();
 }
 
+const sessionInfoListeners = new Set<(sessionId: string) => void>();
+
+/** Calls `listener` with a session's ID after its stored info changes (settings, usage, mode). */
+export function onSessionInfoChanged(listener: (sessionId: string) => void): () => void {
+  sessionInfoListeners.add(listener);
+  return () => sessionInfoListeners.delete(listener);
+}
+
+function notifySessionInfoChanged(sessionId: string): void {
+  for (const listener of sessionInfoListeners) listener(sessionId);
+}
+
 function mutateSessionStore(
   sessionId: string,
   mutate: (session: SessionInfo) => void,
@@ -248,6 +260,7 @@ function mutateSessionStore(
   const session = sessions.find((entry) => entry.id === sessionId);
   if (!session) return false;
   mutate(session);
+  notifySessionInfoChanged(sessionId);
   pendingSessionStoreSnapshot = sessions;
   if (mode === "coalesced") {
     scheduleSessionStoreFlush();
@@ -282,6 +295,7 @@ export function saveSession(
     sessions.push(session);
   }
   writeStore(sessions, mode);
+  notifySessionInfoChanged(session.id);
 }
 
 export function getSession(id: string): SessionInfo | undefined {
@@ -301,6 +315,7 @@ export function updateSessionAgentSettings(id: string, patch: Partial<AgentSessi
     ...patch,
   };
   writeStore(sessions);
+  notifySessionInfoChanged(id);
 }
 
 /** Clear a transferred handoff only after the destination accepted it. */

@@ -1128,6 +1128,8 @@ export interface GetPushRegistrationMessage {
 export interface SetEffortMessage {
   type: "set_effort";
   effort: "minimal" | "low" | "medium" | "high" | "max" | "xhigh" | "ultra";
+  /** Another session than the open one, such as an XR side chat's. */
+  sessionId?: string;
 }
 
 export interface SetCodexFastModeMessage {
@@ -1150,6 +1152,8 @@ export interface SetClaudeAutoCompactWindowMessage {
 
 export interface SetThinkingMessage {
   type: "set_thinking";
+  /** Another session than the open one, such as an XR side chat's. */
+  sessionId?: string;
   thinking:
     | { type: "adaptive" }
     | { type: "enabled"; budgetTokens: number }
@@ -1242,6 +1246,21 @@ export interface SetModelMessage {
 export interface SetPermissionModeMessage {
   type: "set_permission_mode";
   mode: string;
+  /** Another session than the open one, such as an XR side chat's. */
+  sessionId?: string;
+}
+
+/** A session's header values, in its transcript view's meta. */
+export interface TranscriptHeader {
+  backend: Backend;
+  model?: string;
+  effort?: AgentEffort;
+  thinking?: AgentThinkingSetting;
+  codexFastMode?: boolean;
+  claudeAutoCompact?: boolean;
+  permissionMode?: string;
+  lastUsage?: SessionInfo["lastUsage"];
+  lastContextUsage?: SessionInfo["lastContextUsage"];
 }
 
 export interface McpStatusRequestMessage {
@@ -2601,7 +2620,11 @@ export interface ServerCapabilitiesMessage {
   codexGoals?: {
     version: number;
   };
-  /** Accepts side_prompt, for chats outside the connection's open session. */
+  /**
+   * Accepts side_prompt, for chats outside the connection's open session.
+   * Version 2: set_effort, set_thinking and set_permission_mode take a
+   * sessionId, and transcript views carry a `header` in their meta.
+   */
   sidePrompt?: {
     version: number;
   };

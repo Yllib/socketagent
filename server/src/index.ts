@@ -49,7 +49,7 @@ import { CODEX_NATIVE_SLASH_COMMANDS, CodexSession, type CodexTurnLineage, archi
 import { GeminiSession } from "./gemini-session";
 import { startBashCapturePruning } from "./bash-capture";
 import { readFullOutput, startFullOutputTrimming } from "./full-output-store";
-import { listSessions as listStoredSessions, listSessionsWithNativeBackends, getSession, saveSession, getHistory, getHistoryCount, getLastHistorySessionSeq, getHistorySince, getRunBoundary, getHistoryPage, getHistoryPageToLastPrompt, getResumeHistoryPage, getCompletionTranscriptTarget, getHistoryEntryByToolUseId, appVisibleHistory, hasPersistedUserContentPrefix, hasPersistedPrompt, rememberListHistory, rememberSearchAllHistory, markComputerAccessResolved, updateMemoryCards, getMemoryCardEntry, deleteSession, deleteSessionArtifacts, makeSessionPermanent, clearSessionContext, cleanupPendingToolCalls, cleanupAllPendingToolCallsInBatches, compactHistoryStorage, getTodos, dismissTodos, getActiveTaskStates, getBrowserSessionHistory, backfillClaudeTasksFromHistory, settleStaleRuntimeTaskStates, getUnrecordedClaudeMessages, hasClaudeTranscript, appendHistory, appendHistoryBulk, appendNativeHistorySuffix, updateSessionActivity, updateSessionAgentSettings, getSdkEvents, getSdkEventCount, markQuestionAnswered, getPersistedSecureInputRequest, markSecureInputRequestResolved, getLastHistoryTimestamp, listSdkSessions, listCodexSessions, listCodexNativeSdkSessions, readCodexRolloutHistory, readCodexRolloutAgentSettings, readCodexAppServerThreadHistory, getRecentCwds, addRecentCwd, removeRecentCwd, truncateHistoryAtMessage, getLastPromptSuggestion, getLastPermissionMode, listArchivesWithNativeCodex, getArchiveHistory, restoreArchive, restoreCodexNativeArchive, deleteArchive, isCodexThreadArchived, isCodexNativeArchiveTs, getCodexNativeThreadSessionInfo, getClaudeNativeSessionInfo, markSessionArchived, archivedSessionIds, renameCodexNativeThread, renameClaudeNativeSession, invalidateCodexNativeListCache, findCodexRolloutFile, getJsonlPath, removeHtmlPlanHistoryEntries, updateHtmlPlanHistoryEntry, repairStoredTranscriptIdentitiesOnce } from "./session-store";
+import { listSessions as listStoredSessions, listSessionsWithNativeBackends, getSession, saveSession, getHistory, getHistoryCount, getLastHistorySessionSeq, getHistorySince, getRunBoundary, getHistoryPage, getHistoryPageToLastPrompt, getResumeHistoryPage, getCompletionTranscriptTarget, getHistoryEntryByToolUseId, appVisibleHistory, hasPersistedUserContentPrefix, hasPersistedPrompt, rememberListHistory, rememberSearchAllHistory, markComputerAccessResolved, updateMemoryCards, getMemoryCardEntry, deleteSession, deleteSessionArtifacts, makeSessionPermanent, clearSessionContext, cleanupPendingToolCalls, cleanupAllPendingToolCallsInBatches, compactHistoryStorage, getTodos, dismissTodos, getActiveTaskStates, getBrowserSessionHistory, backfillClaudeTasksFromHistory, settleStaleRuntimeTaskStates, getUnrecordedClaudeMessages, hasClaudeTranscript, appendHistory, appendHistoryBulk, appendNativeHistorySuffix, updateSessionActivity, updateSessionAgentSettings, getSdkEvents, getSdkEventCount, markQuestionAnswered, getPersistedSecureInputRequest, markSecureInputRequestResolved, getLastHistoryTimestamp, listSdkSessions, listCodexSessions, listCodexNativeSdkSessions, readCodexRolloutHistory, readCodexRolloutAgentSettings, readCodexAppServerThreadHistory, getRecentCwds, addRecentCwd, removeRecentCwd, truncateHistoryAtMessage, getLastPromptSuggestion, getLastPermissionMode, onSessionInfoChanged, listArchivesWithNativeCodex, getArchiveHistory, restoreArchive, restoreCodexNativeArchive, deleteArchive, isCodexThreadArchived, isCodexNativeArchiveTs, getCodexNativeThreadSessionInfo, getClaudeNativeSessionInfo, markSessionArchived, archivedSessionIds, renameCodexNativeThread, renameClaudeNativeSession, invalidateCodexNativeListCache, findCodexRolloutFile, getJsonlPath, removeHtmlPlanHistoryEntries, updateHtmlPlanHistoryEntry, repairStoredTranscriptIdentitiesOnce } from "./session-store";
 import { mergeSessionListBase, createNativeRefreshCoordinator, sessionListSummary } from "./session-list-snapshot";
 import { expiredFleetingSessions, fleetingExpiresAt, fleetingChildExpiredMessage, requireStartLifetime } from "./fleeting-sessions";
 import { watchNativeSessionFolders } from "./native-session-watcher";
@@ -125,7 +125,7 @@ import { AUTH_CODE_TTL_MS, AiConnectorOAuth, PendingSignIn, normalizePublicUrl }
 import { ConnectorHostActions } from "./ai-connector-host-actions";
 import { AiConnectorHttp } from "./ai-connector-http";
 import type { AiConnectorGrant, AiConnectorSettings } from "./ai-connector-store";
-import type { AiConnectorStatusServerMessage, ProjectBoardMemberServerMessage } from "./protocol";
+import type { AiConnectorStatusServerMessage, ProjectBoardMemberServerMessage, TranscriptHeader } from "./protocol";
 import { isAuthFailureMessage } from "./backend-auth";
 import { clearBackendHealthOverride, getBackendHealth, getGeminiAvailability, getAdvertisedServerSettings, onBackendHealthChange, getClaudeAutoCompactWindow, getDefaultCwd, getServerSystemPrompt, invalidateBackendHealthCache, isServerSystemPromptInitialized, markBackendAuthRequired, normalizeClaudeAutoCompactWindow, setClaudeAutoCompactWindow, setDefaultCwd, setServerSystemPrompt, getSentFileRetentionDays, setSentFileRetentionDays, setInstallRepairWarning, setPairingProblem, setWindowsServiceWarning } from "./server-settings";
 import { clearPushRegistrations, dropDeviceRegistrations, getPushDeliveryCapabilities, isPushTokenRegistered, registerPushToken, relayPushTokens, sendPushNotification, setPushTransport, shouldSendForwardedPush, unregisterPushToken } from "./push-notifications";
@@ -681,6 +681,7 @@ const views = new ViewHub({
             runStats: clientRunStats(getSessionRunStats(sessionId)) || { completedCount: 0, totalDurationMs: 0 },
             ...(todos.length > 0 ? { todos } : {}),
             ...(promptSuggestion ? { promptSuggestion } : {}),
+            header: transcriptHeader(sessionId),
           },
           rows: page.rows,
         };
@@ -689,6 +690,31 @@ const views = new ViewHub({
   },
 });
 onHistoryChanged((sessionId) => views.invalidate("transcript", sessionId));
+// The header in a transcript's meta reads the stored session info.
+onSessionInfoChanged((sessionId) => views.invalidate("transcript", sessionId));
+
+/**
+ * What a chat header shows for a session the connection may not have open:
+ * its settings, mode and last usage. XR side chat windows read it from the
+ * transcript view's meta.
+ */
+function transcriptHeader(sessionId: string): TranscriptHeader {
+  const info = getSession(sessionId);
+  const live = activeSessions.get(sessionId);
+  const settings = live ? live.getAgentSettings() : persistedAgentSettings(info);
+  const permissionMode = live?.permissionMode || info?.permissionMode || getLastPermissionMode(sessionId);
+  return {
+    backend: info?.backend ?? "claude",
+    ...(settings.model ? { model: settings.model } : {}),
+    ...(settings.effort ? { effort: settings.effort } : {}),
+    ...(settings.thinking ? { thinking: settings.thinking } : {}),
+    ...(settings.codexFastMode !== undefined ? { codexFastMode: settings.codexFastMode } : {}),
+    ...(settings.claudeAutoCompact !== undefined ? { claudeAutoCompact: settings.claudeAutoCompact } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+    ...(info?.lastUsage ? { lastUsage: info.lastUsage } : {}),
+    ...(info?.lastContextUsage ? { lastContextUsage: info.lastContextUsage } : {}),
+  };
+}
 
 /** Sends a legacy broadcast to every connection not subscribed to `view`. */
 function broadcastLegacyView(view: string, raw: string): void {
@@ -1713,7 +1739,7 @@ function serverCapabilitiesPayload(
     codexGoals: { version: 1 },
     sessionMemory: { version: 1 },
     taskDismissals: { version: 1 },
-    sidePrompt: { version: 1 },
+    sidePrompt: { version: 2 },
     claudeBackgroundTasks: { version: 1 },
     claudeAdditionalDirectories: { version: 1 },
     browserSessions: {
@@ -4685,6 +4711,16 @@ function createConnectionHandler(
 ) {
   let activeSession: Session | null = null;
   let activeSessionId: string | null = null;
+  /**
+   * The session a settings message changes: the open one when it names none
+   * or names the open one, else that session if it runs here. `id` is the
+   * named session, for saving the setting when nothing runs.
+   */
+  const settingsTarget = (sessionId: string | undefined): { session: Session | null; id: string } => {
+    const id = (sessionId ?? "").trim();
+    if (!id || (activeSession && sessionInstanceId(activeSession) === id)) return { session: activeSession, id: "" };
+    return { session: activeSessions.get(id) ?? null, id };
+  };
   let pendingTtsEnabled = false;
   let pendingTtsEngine: "system" | "kokoro_server" | "kokoro_device" = "system";
   let pendingKokoroVoice = "af_heart";
@@ -8718,11 +8754,15 @@ function createConnectionHandler(
       case "set_effort": {
         const effort = msg.effort;
         if (['minimal', 'low', 'medium', 'high', 'max', 'xhigh', 'ultra'].includes(effort)) {
-          if (activeSession) {
-            if (activeSession instanceof CodexSession || activeSession instanceof GeminiSession) activeSession.setEffort(effort);
-            else if (isClaudeEffort(effort)) activeSession.setEffort(effort);
+          const { session: target, id: savedId } = settingsTarget(msg.sessionId);
+          if (target) {
+            if (target instanceof CodexSession || target instanceof GeminiSession) target.setEffort(effort);
+            else if (isClaudeEffort(effort)) target.setEffort(effort);
+          } else if (savedId && getSession(savedId)) {
+            // Not running here. The saved setting applies when it resumes.
+            updateSessionAgentSettings(savedId, { effort });
           }
-          console.log(`Effort set to ${effort} (session ${activeSession ? 'active' : 'none'})`);
+          console.log(`Effort set to ${effort} (session ${target ? 'live' : savedId ? 'saved' : 'none'})`);
         }
         break;
       }
@@ -8779,10 +8819,13 @@ function createConnectionHandler(
       case "set_thinking": {
         const thinking = msg.thinking;
         if (thinking && ['adaptive', 'enabled', 'disabled'].includes(thinking.type)) {
-          if (activeSession) {
-            activeSession.setThinking(thinking);
+          const { session: target, id: savedId } = settingsTarget(msg.sessionId);
+          if (target) {
+            target.setThinking(thinking);
+          } else if (savedId && getSession(savedId)) {
+            updateSessionAgentSettings(savedId, { thinking });
           }
-          console.log(`Thinking set to ${JSON.stringify(thinking)} (session ${activeSession ? 'active' : 'none'})`);
+          console.log(`Thinking set to ${JSON.stringify(thinking)} (session ${target ? 'live' : savedId ? 'saved' : 'none'})`);
         }
         break;
       }
@@ -8914,11 +8957,16 @@ function createConnectionHandler(
 
       case "set_permission_mode": {
         const mode = msg.mode;
-        if (activeSession && mode) {
-          activeSession.setPermissionMode(mode).catch((e: unknown) => {
+        const { session: target, id: savedId } = settingsTarget(msg.sessionId);
+        if (target && mode) {
+          target.setPermissionMode(mode).catch((e: unknown) => {
             console.error(`[set_permission_mode] error: ${e}`);
             sendJson({ type: "error", message: `Failed to set permission mode: ${errorMessage(e)}` });
           });
+        } else if (savedId && SCHEDULED_PERMISSION_MODES.has(mode)) {
+          // Not running here. Resuming restores the saved mode.
+          const stored = getSession(savedId);
+          if (stored) saveSession({ ...stored, permissionMode: mode });
         }
         break;
       }

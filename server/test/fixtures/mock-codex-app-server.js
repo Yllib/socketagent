@@ -26,6 +26,13 @@ lines.on("line", (line) => {
     return;
   }
   if (message.method === "test/exit") process.exit(0);
+  if (message.method === "model/list") {
+    process.stdout.write(`${JSON.stringify({ id: message.id, result: { data: [
+      { id: "gpt-mock", displayName: "GPT Mock", isDefault: true },
+      { id: "gpt-mock-hidden", displayName: "GPT Mock Hidden", hidden: true },
+    ] } })}\n`);
+    return;
+  }
   if (message.id !== undefined) {
     process.stdout.write(`${JSON.stringify({ id: message.id, result: message.params })}\n`);
   }

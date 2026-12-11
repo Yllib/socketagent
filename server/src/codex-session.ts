@@ -151,6 +151,61 @@ function codexReasoningOptions(value: unknown) {
   });
 }
 
+function codexModelId(model: Record<string, unknown>): string {
+  return String(model?.id || model?.model || model?.value || "").trim();
+}
+
+/** Reads the model records out of a `model/list` response. */
+function codexModelRecords(result: unknown): Array<Record<string, unknown>> {
+  const response = isCodexRecord(result) ? result : {};
+  return codexRecordArray(Array.isArray(response.data) ? response.data :
+    Array.isArray(response.models) ? response.models : result);
+}
+
+function visibleCodexModels(records: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  return records.filter((model) => model.hidden !== true).slice(0, 50);
+}
+
+/**
+ * Turns Codex model records into the cached catalog entries the app lists.
+ * `current` marks [currentModel]; `isDefault` keeps Codex's own default so a
+ * catalog saved without a session still knows which model new chats get.
+ */
+function codexCatalogModels(records: Array<Record<string, unknown>>, currentModel: string | undefined) {
+  return records
+    .map((model) => {
+      const id = codexModelId(model);
+      if (!id) return null;
+      const tiers = codexRecordArray(model.serviceTiers)
+        .map((tier) => String(tier.name || tier.id || "")).filter(Boolean);
+      const descriptionParts = [
+        model.description ? String(model.description) : "",
+        tiers.length > 0 ? `Tiers: ${tiers.join(", ")}` : "",
+      ].filter(Boolean);
+      const supportedReasoningEfforts = codexReasoningOptions(model.supportedReasoningEfforts);
+      return {
+        id,
+        value: id,
+        displayName: String(model.displayName || model.name || model.title || id),
+        description: descriptionParts.join(" · "),
+        current: id === currentModel,
+        ...(model.isDefault === true ? { isDefault: true } : {}),
+        ...(tiers.length > 0 ? { tiers } : {}),
+        ...(supportedReasoningEfforts.length > 0 ? { supportedReasoningEfforts } : {}),
+        ...(model.defaultReasoningEffort ? { defaultReasoningEffort: String(model.defaultReasoningEffort) } : {}),
+        ...(Array.isArray(model.inputModalities)
+          ? { inputModalities: model.inputModalities.map(String) }
+          : {}),
+        ...(typeof model.supportsPersonality === "boolean"
+          ? { supportsPersonality: model.supportsPersonality }
+          : {}),
+        ...(model.upgrade ? { upgrade: model.upgrade } : {}),
+        ...(model.upgradeInfo ? { upgradeInfo: model.upgradeInfo } : {}),
+      };
+    })
+    .filter((model) => model !== null);
+}
+
 function isSocketAgentEffort(value: unknown) {
   return value === "minimal" || value === "low" || value === "medium" || value === "high" ||
     value === "max" || value === "xhigh" || value === "ultra";
@@ -2620,50 +2675,17 @@ export class CodexSession {
       if (modelCatalogIsFresh(cachedCatalog)) return;
     }
     try {
-      const rawModels = await this.listCodexModelRecords();
-      const visible = rawModels
-        .filter((model) => model && model.hidden !== true)
-        .slice(0, 50);
+      const visible = visibleCodexModels(await this.listCodexModelRecords());
       const configuredModel = this.configuredCodexModel();
       const defaultModel = visible
-        .map((model) => ({ model, id: this.codexModelId(model) }))
+        .map((model) => ({ model, id: codexModelId(model) }))
         .find((entry) => entry.id && entry.model.isDefault === true)?.id;
       const currentModel = this._model || configuredModel || defaultModel || this.codexModel();
       if (!this._model && currentModel) {
         this._model = currentModel;
         this.persistAgentSettings({ model: currentModel });
       }
-      const models = visible
-        .map((model) => {
-          const id = this.codexModelId(model);
-          if (!id) return null;
-          const tiers = codexRecordArray(model.serviceTiers)
-            .map((tier) => String(tier.name || tier.id || "")).filter(Boolean);
-          const descriptionParts = [
-            model.description ? String(model.description) : "",
-            tiers.length > 0 ? `Tiers: ${tiers.join(", ")}` : "",
-          ].filter(Boolean);
-          const supportedReasoningEfforts = codexReasoningOptions(model.supportedReasoningEfforts);
-          return {
-            id,
-            value: id,
-            displayName: String(model.displayName || model.name || model.title || id),
-            description: descriptionParts.join(" · "),
-            current: id === currentModel,
-            ...(tiers.length > 0 ? { tiers } : {}),
-            ...(supportedReasoningEfforts.length > 0 ? { supportedReasoningEfforts } : {}),
-            ...(model.defaultReasoningEffort ? { defaultReasoningEffort: String(model.defaultReasoningEffort) } : {}),
-            ...(Array.isArray(model.inputModalities)
-              ? { inputModalities: model.inputModalities.map(String) }
-              : {}),
-            ...(typeof model.supportsPersonality === "boolean"
-              ? { supportsPersonality: model.supportsPersonality }
-              : {}),
-            ...(model.upgrade ? { upgrade: model.upgrade } : {}),
-            ...(model.upgradeInfo ? { upgradeInfo: model.upgradeInfo } : {}),
-          };
-        })
-        .filter((model) => model !== null);
+      const models = codexCatalogModels(visible, currentModel);
       this.normalizeEffortForModel(currentModel);
       const saved = saveCachedModelCatalog("codex", models);
       this.publishSupportedModels(saved.models, { updatedAt: saved.updatedAt });
@@ -2675,10 +2697,7 @@ export class CodexSession {
   /** Lists Codex's model catalog for this account, hidden models included. */
   private async listCodexModelRecords(): Promise<Array<Record<string, unknown>>> {
     await this.ensureAppServer();
-    const result = await this.appServer!.listModels();
-    const response = isCodexRecord(result) ? result : {};
-    return codexRecordArray(Array.isArray(response.data) ? response.data :
-      Array.isArray(response.models) ? response.models : result);
+    return codexModelRecords(await this.appServer!.listModels());
   }
 
   /**
@@ -2698,10 +2717,10 @@ export class CodexSession {
     } catch {
       return model;
     }
-    if (catalog.length === 0 || catalog.some((entry) => this.codexModelId(entry) === model)) return model;
+    if (catalog.length === 0 || catalog.some((entry) => codexModelId(entry) === model)) return model;
     const visible = catalog.filter((entry) => entry.hidden !== true);
     const replacement = visible.find((entry) => entry.isDefault === true) || visible[0];
-    const replacementId = replacement ? this.codexModelId(replacement) : "";
+    const replacementId = replacement ? codexModelId(replacement) : "";
     if (!replacement || !replacementId) return model;
     console.warn(`[CodexModels] ${model} is no longer offered; session now uses ${replacementId}`);
     this.applyModel(replacementId);
@@ -2744,10 +2763,6 @@ export class CodexSession {
     };
     this._lastSupportedModels = message;
     this.send(message);
-  }
-
-  private codexModelId(model: Record<string, unknown>): string {
-    return String(model?.id || model?.model || model?.value || "").trim();
   }
 
   private normalizeEffortForModel(modelId?: string | null): void {
@@ -6897,6 +6912,19 @@ export async function clearCodexAppServerGoal(threadId: string, cwd: string): Pr
 // ─── Backend availability detection ─────────────────────────────────────────
 
 /** Waits for a current Codex CLI check without blocking the event loop. */
+/**
+ * Fetches Codex's model list without a session and saves it as the cached
+ * catalog, so new models reach the app's pickers even when no Codex chat is
+ * open. Runs on the server's hourly maintenance timer.
+ */
+export async function refreshCodexModelCatalog(): Promise<void> {
+  if (playReviewModeEnabled()) return;
+  const records = await withStandaloneAppServerClient(os.homedir(), (client) => client.listModels());
+  const models = codexCatalogModels(visibleCodexModels(codexModelRecords(records)), undefined);
+  if (models.length === 0) return;
+  saveCachedModelCatalog("codex", models);
+}
+
 export async function getCodexAvailability(): Promise<CodexAvailability> {
   // Review sessions use the built-in deterministic runner and require no CLI.
   if (playReviewModeEnabled()) return { available: true };

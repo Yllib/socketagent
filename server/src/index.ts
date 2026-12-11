@@ -45,7 +45,7 @@ import { flushSessionStore, flushSdkEventQueue, getTranscriptViewPage, onHistory
 import { execFile, execFileSync, execSync, spawn } from "child_process";
 import { WebSocketServer, WebSocket } from "ws";
 import { ClaudeSession, refreshClaudeExecutableInfo } from "./claude-session";
-import { CODEX_NATIVE_SLASH_COMMANDS, CodexSession, type CodexTurnLineage, archiveCodexAppServerThread, clearCodexAppServerGoal, compactCodexAppServerThread, createSession, sessionBackend, getCodexAppServerGoal, rollbackCodexAppServerThread, rewindCodexAppServerToMessage, Session, setCodexAppServerGoal, detectAvailableBackends, getCodexAvailability, isCodexAuthError, unarchiveCodexAppServerThread } from "./codex-session";
+import { CODEX_NATIVE_SLASH_COMMANDS, CodexSession, type CodexTurnLineage, archiveCodexAppServerThread, clearCodexAppServerGoal, compactCodexAppServerThread, createSession, sessionBackend, getCodexAppServerGoal, rollbackCodexAppServerThread, rewindCodexAppServerToMessage, Session, setCodexAppServerGoal, detectAvailableBackends, getCodexAvailability, isCodexAuthError, refreshCodexModelCatalog, unarchiveCodexAppServerThread } from "./codex-session";
 import { GeminiSession } from "./gemini-session";
 import { startBashCapturePruning } from "./bash-capture";
 import { readFullOutput, startFullOutputTrimming } from "./full-output-store";
@@ -14421,6 +14421,20 @@ if (managedBackendAutoUpdateEnabled()) {
 } else {
   console.log("[Auto-update] Managed backend updates disabled by SOCKETAGENT_AUTO_UPDATE_MANAGED_BACKENDS");
 }
+
+// Codex's model list otherwise refreshes only when a Codex chat opens, so a
+// new model stayed out of the pickers until the user happened to start one.
+// The first run waits a few minutes so a startup CLI update finishes first.
+async function refreshModelCatalogs(): Promise<void> {
+  if (!detectAvailableBackends().includes("codex")) return;
+  try {
+    await refreshCodexModelCatalog();
+  } catch (error) {
+    console.warn(`[CodexModels] Hourly refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+setTimeout(() => void refreshModelCatalogs(), 3 * 60 * 1000).unref();
+setInterval(() => void refreshModelCatalogs(), 60 * 60 * 1000).unref();
 
 if (process.platform === "win32") {
   if (!serviceState.service && !deviceRegistry.readable) startPairingRepairToast(SERVER_DIR);

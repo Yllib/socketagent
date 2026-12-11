@@ -92,8 +92,21 @@ export interface BrowserSnapshot {
   elements: BrowserSnapshotElement[];
   /** Embedded frames with content, numbered as elements reference them. */
   frames: Array<{ frame: number; url: string }>;
+  /** Embedded frames that failed to answer, so a blank snapshot says why. */
+  unreadable?: Array<{ url: string; error: string }>;
   /** What the page waits on, from pendingPrompt. */
   prompt?: string;
+}
+
+/** A file the page downloaded, saved under the downloads folder. */
+export interface BrowserDownload {
+  name: string;
+  url: string;
+  state: "downloading" | "completed" | "canceled";
+  /** Where the file is, once it finished. */
+  path?: string;
+  /** Set once an agent result has mentioned the finished download. */
+  reported?: boolean;
 }
 
 export type BrowserMouseButton = "left" | "middle" | "right" | "none";
@@ -283,6 +296,14 @@ interface RunningBrowserSession {
   frameTargets: Set<string>;
   /** The frame each element ref from the latest snapshot lives in. */
   refFrames: Map<string, PageFrame>;
+  /** The number the next new element ref gets. Refs stay on their element across snapshots. */
+  nextRef: number;
+  /** The latest snapshot, which action results compare against to report what changed. */
+  lastSnapshot?: BrowserSnapshot;
+  /** Secrets typed into this browser, kept out of anything read back to the agent. */
+  typedSecrets: Set<string>;
+  /** Files downloaded in this browser, newest last. */
+  downloads: BrowserDownload[];
   /** The isolated world agent scripts use in each embedded frame, by frame ID. */
   frameContexts: Map<string, number>;
   /** Viewer input runs one event at a time, in arrival order. */
@@ -337,7 +358,56 @@ const PROBE_TIMEOUT_MS = 5_000;
 const CONGESTION_RETRY_MS = 40;
 
 /** The keys the key action takes, for its tool description and errors. */
-export const BROWSER_KEYS = "Enter, Tab, Backspace, Escape, Space, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, or Ctrl+A";
+export const BROWSER_KEYS = "A key or shortcut: Enter, Tab, Backspace, Delete, Escape, Space, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Insert, F1 to F12, or one character, after any of Ctrl+, Shift+, Alt+ and Meta+. For example Ctrl+V or Ctrl+Shift+End.";
+
+/** Keys the key action takes by name, by their upper-case name. */
+const AGENT_NAMED_KEYS: Record<string, string> = {
+  ENTER: "Enter", RETURN: "Enter", TAB: "Tab", BACKSPACE: "Backspace", DELETE: "Delete", DEL: "Delete",
+  ESCAPE: "Escape", ESC: "Escape", SPACE: "Space", INSERT: "Insert",
+  PAGEUP: "PageUp", PAGEDOWN: "PageDown", HOME: "Home", END: "End",
+  ARROWUP: "ArrowUp", ARROWDOWN: "ArrowDown", ARROWLEFT: "ArrowLeft", ARROWRIGHT: "ArrowRight",
+  UP: "ArrowUp", DOWN: "ArrowDown", LEFT: "ArrowLeft", RIGHT: "ArrowRight",
+};
+
+/** The DOM code of each US-layout punctuation key. */
+const PUNCTUATION_CODES: Record<string, string> = {
+  ";": "Semicolon", "=": "Equal", ",": "Comma", "-": "Minus", ".": "Period", "/": "Slash",
+  "`": "Backquote", "[": "BracketLeft", "\\": "Backslash", "]": "BracketRight", "'": "Quote",
+};
+
+/**
+ * Reads an agent's key, such as "Enter", "a" or "Ctrl+Shift+End", into a
+ * key event. Modifier bits are 1 Alt, 2 Ctrl, 4 Meta, 8 Shift. On macOS
+ * Ctrl+C and the other editing shortcuts become Meta, as a Mac user types them.
+ */
+export function parseAgentKey(raw: string): { key: string; code: string; modifiers: number; text?: string } {
+  const value = String(raw || "").trim();
+  // "Ctrl++" names the plus key itself.
+  const parts = value.endsWith("++") ? [...value.slice(0, -2).split("+"), "+"] : value.split("+");
+  const name = parts.pop() ?? "";
+  let modifiers = 0;
+  for (const part of parts) {
+    const bit = ({ ALT: 1, OPTION: 1, CTRL: 2, CONTROL: 2, META: 4, CMD: 4, COMMAND: 4, SHIFT: 8 } as Record<string, number>)[part.trim().toUpperCase()];
+    if (!bit) throw new Error(`Unknown modifier ${JSON.stringify(part)}. ${BROWSER_KEYS}`);
+    modifiers |= bit;
+  }
+  const shortcut = (modifiers & 7) !== 0;
+  if (process.platform === "darwin" && (modifiers & 2) && /^[acvxyz]$/i.test(name)) modifiers = (modifiers & ~2) | 4;
+  const named = AGENT_NAMED_KEYS[name.toUpperCase()];
+  if (named === "Space") return { key: " ", code: "Space", modifiers, ...(shortcut ? {} : { text: " " }) };
+  // Enter types "\r" on a real keyboard, and forms submit on that keypress.
+  if (named === "Enter" && !shortcut) return { key: named, code: named, modifiers, text: "\r" };
+  if (named) return { key: named, code: named, modifiers };
+  const fn = /^F([1-9]|1[0-2])$/i.exec(name);
+  if (fn) return { key: `F${fn[1]}`, code: `F${fn[1]}`, modifiers };
+  if ([...name].length !== 1) throw new Error(`Unknown key ${JSON.stringify(name)}. ${BROWSER_KEYS}`);
+  const shift = (modifiers & 8) !== 0;
+  const key = /[a-z]/i.test(name) ? (shift ? name.toUpperCase() : name.toLowerCase()) : name;
+  const code = /[a-z]/i.test(name) ? `Key${name.toUpperCase()}`
+    : /[0-9]/.test(name) ? `Digit${name}`
+    : PUNCTUATION_CODES[name] ?? "";
+  return { key, code, modifiers, ...(shortcut ? {} : { text: key }) };
+}
 
 /** Windows virtual key codes, which Chrome needs to run keys like Backspace and arrows. */
 const VIRTUAL_KEY_CODES: Record<string, number> = {
@@ -450,6 +520,9 @@ function findRef(ref: string): string {
   return `${SHADOW_ROOTS}.map((root) => root.querySelector('[data-socketagent-ref="${ref}"]')).find(Boolean)`;
 }
 
+/** The most clipboard text an agent can read. Long text is handed over as a file. */
+const MAX_CLIPBOARD_READ = 20 * 1024 * 1024;
+
 /** Element refs a snapshot hands out per frame and in total. */
 const SNAPSHOT_FRAME_ELEMENTS = 300;
 const SNAPSHOT_TOTAL_ELEMENTS = 600;
@@ -482,6 +555,23 @@ export function browserDataDir(browserExecutable = resolveBrowserBinary(), servi
     return path.join(process.env.HOME || os.homedir(), "snap", "chromium", "common", "socketagent-browser-sessions");
   }
   return path.join(socketAgentDataDir(), service ? "browser-sessions-system" : "browser-sessions");
+}
+
+/** Where pages' downloads go, beside the profiles so a sandboxed Chromium can write there too. */
+export function browserDownloadsDir(): string {
+  const profiles = browserDataDir();
+  return path.join(path.dirname(profiles), path.basename(profiles).replace("sessions", "downloads"));
+}
+
+/** [dir]/[name], or name (2), name (3) and so on when that file exists. */
+function freeFilePath(dir: string, name: string): string {
+  const safe = name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").replace(/^\.+/, "").slice(0, 200) || "download";
+  const extension = path.extname(safe);
+  const stem = safe.slice(0, safe.length - extension.length);
+  for (let n = 1; ; n++) {
+    const candidate = path.join(dir, n === 1 ? safe : `${stem} (${n})${extension}`);
+    if (!fs.existsSync(candidate)) return candidate;
+  }
 }
 
 const PROFILE_ACCOUNT_FILE = "socketagent-account.json";
@@ -994,13 +1084,30 @@ const snapshotFrameSchema = z.object({
     checked: z.boolean().optional(), pressed: z.boolean().optional(), expanded: z.boolean().optional(),
     disabled: z.boolean(),
   })),
+  next: z.number().int().positive(),
 });
 
 /**
- * Lists one frame's text and visible controls, tagging each control with a
- * ref numbered from [start] so refs stay unique across frames.
+ * Page script: JSON.stringify that ignores toJSON methods a page added to
+ * built-in prototypes. Old libraries such as Prototype.js give arrays a
+ * toJSON that returns a string, which would turn every list into text.
  */
-function snapshotExpression(start: number, limit: number, textLimit: number): string {
+const SAFE_STRINGIFY = `((value) => {
+  const protos = [Array.prototype, Object.prototype, String.prototype, Number.prototype, Boolean.prototype];
+  const saved = protos.map((proto) => Object.getOwnPropertyDescriptor(proto, 'toJSON'));
+  protos.forEach((proto, i) => { if (saved[i]) delete proto.toJSON; });
+  try { return JSON.stringify(value); }
+  finally { protos.forEach((proto, i) => { if (saved[i]) Object.defineProperty(proto, 'toJSON', saved[i]); }); }
+})`;
+
+/**
+ * Lists one frame's text and visible controls. An element keeps the ref an
+ * earlier snapshot gave it, so refs survive the page changing around them.
+ * New elements are numbered from [next], or from 1 in the top frame of a
+ * page no snapshot has tagged yet, and always past refs the document holds.
+ * Returns the next free number.
+ */
+function snapshotExpression(next: number, top: boolean, limit: number, textLimit: number): string {
   return String.raw`(() => {
     const visible = (el) => {
       const style = getComputedStyle(el);
@@ -1008,7 +1115,12 @@ function snapshotExpression(start: number, limit: number, textLimit: number): st
       return style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
     };
     const roots = ${SHADOW_ROOTS};
-    for (const root of roots) root.querySelectorAll('[data-socketagent-ref]').forEach((el) => el.removeAttribute('data-socketagent-ref'));
+    // Number past every ref already in this document, which can hold refs
+    // from before the counter last restarted, such as a tab switched back to.
+    const tagged = roots.flatMap((root) => Array.from(root.querySelectorAll('[data-socketagent-ref]')));
+    const highest = Math.max(0, ...tagged.map((node) => Number(/^sa-([0-9]+)$/.exec(node.getAttribute('data-socketagent-ref'))?.[1] || 0)));
+    let next = ${top} && !tagged.length ? 1 : Math.max(${next}, highest + 1);
+    const seen = new Set();
     const selector = [
       'a','button','input','textarea','select','summary',
       '[contenteditable="true"]',
@@ -1040,10 +1152,15 @@ function snapshotExpression(start: number, limit: number, textLimit: number): st
       const value = el.getAttribute(attr);
       return value === null ? undefined : value === 'true';
     };
-    const elements = roots.flatMap((root) => Array.from(root.querySelectorAll(selector))).filter(visible).slice(0, ${limit}).map((node, index) => {
+    const elements = roots.flatMap((root) => Array.from(root.querySelectorAll(selector))).filter(visible).slice(0, ${limit}).map((node) => {
       el = node;
-      const ref = 'sa-' + (${start} + index + 1);
-      el.setAttribute('data-socketagent-ref', ref);
+      // A copied element carries its original's ref, so a repeat gets a new one.
+      let ref = el.getAttribute('data-socketagent-ref');
+      if (!ref || !/^sa-[1-9][0-9]*$/.test(ref) || seen.has(ref)) {
+        ref = 'sa-' + next++;
+        el.setAttribute('data-socketagent-ref', ref);
+      }
+      seen.add(ref);
       const tag = el.tagName.toLowerCase();
       const type = String(el.getAttribute('type') || '').toLowerCase();
       const secretHint = [type, el.id, el.getAttribute('name'), el.getAttribute('autocomplete'), el.getAttribute('aria-label'), el.getAttribute('placeholder')].filter(Boolean).join(' ').toLowerCase();
@@ -1077,11 +1194,12 @@ function snapshotExpression(start: number, limit: number, textLimit: number): st
         disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true')
       };
     });
-    return JSON.stringify({
+    return ${SAFE_STRINGIFY}({
       url: location.href,
       title: document.title,
       text: String(document.body && document.body.innerText || '').slice(0, ${textLimit}),
-      elements
+      elements,
+      next
     });
   })()`;
 }
@@ -1129,12 +1247,13 @@ function selectFieldExpression(ref: string, toEnd: boolean): string {
 /**
  * What a tagged field holds after typing: its value, or the text of an
  * editable element. Empty for password fields, so a typed secret never
- * comes back to the agent.
+ * comes back to the agent, and null when the page replaced the field.
  */
 function fieldValueExpression(ref: string): string {
   return `(() => {
     const el = ${findRef(ref)};
-    if (!el || el.type === 'password') return '';
+    if (!el) return null;
+    if (el.type === 'password') return '';
     return String(typeof el.value === 'string' ? el.value : el.innerText || '').slice(0, 2000);
   })()`;
 }
@@ -1155,7 +1274,7 @@ function selectOptionExpression(ref: string, choice: string): string {
     const want = choice.trim().toLowerCase();
     const match = options.find((option) => label(option).toLowerCase() === want)
       || options.find((option) => option.value.toLowerCase() === want);
-    if (!match) return JSON.stringify({ error: 'no_option', options: options.slice(0, 100).map(label) });
+    if (!match) return ${SAFE_STRINGIFY}({ error: 'no_option', options: options.slice(0, 100).map(label) });
     if (el.disabled || match.disabled) return JSON.stringify({ error: 'disabled' });
     el.scrollIntoView({ block: 'center', inline: 'center' });
     el.focus();
@@ -1544,6 +1663,54 @@ export class BrowserSessionManager {
       }).catch(() => {});
     });
     await browser.command("Target.setDiscoverTargets", { discover: true });
+    await this.trackDownloads(chrome).catch(() => {});
+  }
+
+  /**
+   * Saves the profile's downloads under browserDownloadsDir by their own
+   * names and records each on the window it came from, so agent results can
+   * say where a file went.
+   */
+  private async trackDownloads(chrome: ChromeInstance): Promise<void> {
+    const dir = browserDownloadsDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const pending = new Map<string, BrowserDownload>();
+    chrome.browserCdp.on("Browser.downloadWillBegin", (params) => {
+      const guid = typeof params.guid === "string" ? params.guid : "";
+      if (!guid) return;
+      const frameId = typeof params.frameId === "string" ? params.frameId : "";
+      const browsers = [...chrome.browsers];
+      const session = browsers.find((browser) => browser.tabs.has(frameId)) ?? latestBrowser(browsers);
+      const download: BrowserDownload = {
+        name: typeof params.suggestedFilename === "string" && params.suggestedFilename ? params.suggestedFilename : "download",
+        url: typeof params.url === "string" ? params.url : "",
+        state: "downloading",
+      };
+      pending.set(guid, download);
+      if (!session) return;
+      session.downloads.push(download);
+      if (session.downloads.length > 20) session.downloads.splice(0, session.downloads.length - 20);
+    });
+    chrome.browserCdp.on("Browser.downloadProgress", (params) => {
+      const guid = typeof params.guid === "string" ? params.guid : "";
+      const download = pending.get(guid);
+      if (!download || (params.state !== "completed" && params.state !== "canceled")) return;
+      pending.delete(guid);
+      if (params.state === "canceled") {
+        download.state = "canceled";
+        return;
+      }
+      // Chrome saved it under its ID, which no two downloads share. Give it its name.
+      const target = freeFilePath(dir, download.name);
+      try {
+        fs.renameSync(path.join(dir, guid), target);
+        download.path = target;
+      } catch {
+        download.path = path.join(dir, guid);
+      }
+      download.state = "completed";
+    });
+    await chrome.browserCdp.command("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath: dir, eventsEnabled: true });
   }
 
   private tabOwner(chrome: ChromeInstance, tabId: string): RunningBrowserSession | undefined {
@@ -1612,6 +1779,7 @@ export class BrowserSessionManager {
     session.activeTab = id;
     session.frameTargets = frameTargets;
     session.refFrames.clear();
+    session.lastSnapshot = undefined;
     session.frameContexts.clear();
     previous.close();
     await this.setupPage(session, cdp, frameTargets);
@@ -1978,6 +2146,9 @@ export class BrowserSessionManager {
       lastUsedAt: new Date().toISOString(),
       frameTargets,
       refFrames: new Map<string, PageFrame>(),
+      nextRef: 1,
+      typedSecrets: new Set<string>(),
+      downloads: [],
       frameContexts: new Map<string, number>(),
       inputQueue: Promise.resolve(),
       lastInputAt: 0,
@@ -2384,6 +2555,11 @@ export class BrowserSessionManager {
    * Lists the page's text and visible controls, including those inside
    * embedded frames, and tags each control with a ref for click and type.
    */
+  /** The latest snapshot of this browser, which action results compare against. */
+  lastSnapshot(browserId: string): BrowserSnapshot | undefined {
+    return this.require(browserId).lastSnapshot;
+  }
+
   async snapshot(browserId: string): Promise<BrowserSnapshot> {
     const session = this.require(browserId);
     this.touch(session);
@@ -2403,25 +2579,30 @@ export class BrowserSessionManager {
     session.refFrames.clear();
     const elements: BrowserSnapshotElement[] = [];
     const listedFrames: BrowserSnapshot["frames"] = [];
+    const unreadable: NonNullable<BrowserSnapshot["unreadable"]> = [];
+    const refs = new Set<string>();
     let text = "";
     let url = session.url;
     let title = session.title;
     for (const frame of frames.values()) {
       const top = !frame.parentFrameId;
       if (!top && !(await this.frameBox(session, frames, frame, boxes).catch(() => undefined))) continue;
-      const start = elements.length;
-      const limit = Math.min(SNAPSHOT_FRAME_ELEMENTS, SNAPSHOT_TOTAL_ELEMENTS - start);
+      const limit = Math.min(SNAPSHOT_FRAME_ELEMENTS, SNAPSHOT_TOTAL_ELEMENTS - elements.length);
       const textLimit = Math.min(top ? SNAPSHOT_PAGE_TEXT : SNAPSHOT_FRAME_TEXT, Math.max(0, SNAPSHOT_TOTAL_TEXT - text.length));
       let result: z.infer<typeof snapshotFrameSchema>;
       try {
-        const serialized = readStringResult(await this.evaluateInFrame(session, frame, snapshotExpression(start, limit, textLimit)));
+        const serialized = readStringResult(await this.evaluateInFrame(
+          session, frame, snapshotExpression(session.nextRef, top, limit, textLimit),
+        ));
         if (!serialized) throw new Error("Browser page could not be inspected.");
         result = snapshotFrameSchema.parse(JSON.parse(serialized));
       } catch (error) {
         // A frame can navigate away or detach mid-snapshot. Only the page itself must answer.
         if (top) throw error;
+        if (unreadable.length < 5) unreadable.push({ url: frame.url, error: errorMessage(error).slice(0, 200) });
         continue;
       }
+      session.nextRef = result.next;
       let frameNumber: number | undefined;
       if (top) {
         url = result.url;
@@ -2435,16 +2616,22 @@ export class BrowserSessionManager {
         continue;
       }
       for (const element of result.elements) {
+        // Refs are unique within a frame; one moved between frames would repeat.
+        if (refs.has(element.ref)) continue;
+        refs.add(element.ref);
         session.refFrames.set(element.ref, frame);
         elements.push(frameNumber ? { ...element, frame: frameNumber } : element);
       }
     }
     session.url = url || session.url;
     const prompt = this.pendingPrompt(browserId);
-    return {
+    const snapshot: BrowserSnapshot = {
       profile: session.id, url, title, text: text.slice(0, SNAPSHOT_TOTAL_TEXT), elements, frames: listedFrames,
+      ...(unreadable.length ? { unreadable } : {}),
       ...(prompt ? { prompt } : {}),
     };
+    session.lastSnapshot = snapshot;
+    return snapshot;
   }
 
   async click(browserId: string, ref: string): Promise<void> {
@@ -2456,10 +2643,16 @@ export class BrowserSessionManager {
 
   /**
    * Types [text] into a snapshot field, replacing what it holds or, with
-   * [append], adding to the end. Returns what the field holds afterwards,
-   * which is empty for password fields.
+   * [append], adding to the end, then presses Enter with [submit]. Returns
+   * what the field holds afterwards, which is empty for password fields and
+   * undefined when the page replaced the field.
    */
-  async type(browserId: string, ref: string, text: string, options: { append?: boolean } = {}): Promise<string> {
+  async type(
+    browserId: string,
+    ref: string,
+    text: string,
+    options: { append?: boolean; submit?: boolean } = {},
+  ): Promise<string | undefined> {
     const session = this.require(browserId);
     if (text.length > 16_384) throw new Error("Browser text input is too large.");
     this.assertNoDialog(session);
@@ -2476,10 +2669,31 @@ export class BrowserSessionManager {
     if (text) await session.cdp.command("Input.insertText", { text });
     else if (!options.append) await this.pressKey(session, "BACKSPACE");
     this.touch(session);
-    return readStringResult(await this.evaluateInFrame(session, frame, fieldValueExpression(safeRef)));
+    // Read the field before Enter, which often clears or replaces it.
+    const result = await this.evaluateInFrame(session, frame, fieldValueExpression(safeRef));
+    const value = isRecord(result.result) && result.result.value === null ? undefined : readStringResult(result);
+    if (options.submit) await this.pressKey(session, "ENTER");
+    return value;
   }
 
-  /** Moves the mouse over a snapshot element, for menus and details that show on hover. */
+  /**
+   * Remembers a secret about to be typed into this browser, so redact keeps
+   * it out of everything read back. Very short values would blank out
+   * ordinary text, so those are left alone.
+   */
+  rememberSecret(browserId: string, secret: string): void {
+    if (secret.length >= 4) this.require(browserId).typedSecrets.add(secret);
+  }
+
+  /** [text] with every secret typed into this browser replaced by [secret]. */
+  redact(browserId: string, text: string): string {
+    const session = this.sessions.get(browserId);
+    if (!session) return text;
+    let redacted = text;
+    for (const secret of session.typedSecrets) redacted = redacted.split(secret).join("[secret]");
+    return redacted;
+  }
+
   async hover(browserId: string, ref: string): Promise<void> {
     const session = this.require(browserId);
     this.assertNoDialog(session);
@@ -2604,6 +2818,109 @@ export class BrowserSessionManager {
       await wait(250);
     }
     return false;
+  }
+
+  /**
+   * Waits until the page stops adding or removing content for [quietMs], or
+   * [maxMs] passes, so a result read after an action sees what the action
+   * started, such as search results arriving. Returns at once while a
+   * dialog has the page paused.
+   */
+  async settle(browserId: string, quietMs = 500, maxMs = 3_000): Promise<void> {
+    const session = this.require(browserId);
+    if (this.openDialog(session)) return;
+    const expression = `new Promise((resolve) => {
+      let quiet;
+      const done = () => { observer.disconnect(); clearTimeout(quiet); clearTimeout(cap); resolve(true); };
+      const observer = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(done, ${quietMs}); });
+      observer.observe(document, { subtree: true, childList: true, characterData: true });
+      quiet = setTimeout(done, ${quietMs});
+      const cap = setTimeout(done, ${maxMs});
+    })`;
+    await Promise.race([
+      session.cdp.command("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }).catch(() => undefined),
+      wait(maxMs + 500),
+    ]);
+  }
+
+  /**
+   * Runs an agent's JavaScript in the page, or with [ref] in that element's
+   * frame with the element as `el`, and returns the result as JSON. The page
+   * itself runs it with the page's own scripts in reach; embedded frames run
+   * it beside the page's DOM but apart from its scripts. [script] is an
+   * expression, or a function body that returns a value. Promises are awaited.
+   */
+  async evaluate(browserId: string, script: string, ref?: string): Promise<string> {
+    const session = this.require(browserId);
+    this.assertNoDialog(session);
+    this.touch(session);
+    const target = ref ? await this.refFrame(session, ref) : undefined;
+    const frame = target?.frame ?? { frameId: "", url: session.url };
+    const element = target ? findRef(target.ref) : "undefined";
+    const run = async (body: string): Promise<{ value?: string; error?: string }> => {
+      const expression = `(async () => {
+        const el = ${element};
+        const value = await (${body});
+        return value === undefined ? 'undefined' : ${SAFE_STRINGIFY}(value) ?? String(value);
+      })()`;
+      return await this.withFrameContext(session, frame, async (contextId) => {
+        const result = await Promise.race([
+          session.cdp.command("Runtime.evaluate", {
+            expression, returnByValue: true, awaitPromise: true, ...(contextId === undefined ? {} : { contextId }),
+          }, frame.target),
+          wait(30_000).then(() => undefined),
+        ]);
+        // Reported, not thrown: a throw here would run the script a second time.
+        if (!result) return { error: "The script did not finish within 30 seconds." };
+        const exception = runtimeExceptionDescription(result);
+        return exception ? { error: exception } : { value: readStringResult(result) };
+      });
+    };
+    let outcome = await run(`(${script}
+)`);
+    // Statements are not an expression; run them as a function body instead.
+    if (outcome.error && /SyntaxError/.test(outcome.error)) {
+      const asBody = await run(`(async () => {
+${script}
+})()`);
+      if (!asBody.error || !/SyntaxError/.test(asBody.error)) outcome = asBody;
+    }
+    if (outcome.error) throw new Error(`The script failed: ${outcome.error}`);
+    return outcome.value ?? "";
+  }
+
+  /** This browser's tabs, in the order they opened. */
+  tabs(browserId: string): Array<{ id: string; url: string; title: string; active: boolean }> {
+    const session = this.require(browserId);
+    return [...session.tabs.values()].map((tab) => ({
+      id: tab.id,
+      url: tab.id === session.activeTab ? session.url || tab.url : tab.url,
+      title: tab.id === session.activeTab ? session.title || tab.title : tab.title,
+      active: tab.id === session.activeTab,
+    }));
+  }
+
+  /** Opens [rawUrl] in a new tab of this browser and shows it. */
+  async newTab(browserId: string, rawUrl: string): Promise<void> {
+    const session = this.require(browserId);
+    const url = normalizeBrowserUrl(rawUrl);
+    this.touch(session);
+    await this.enqueue(session, async () => {
+      const chrome = session.chrome;
+      const created = await chrome.browserCdp.command("Target.createTarget", { url });
+      const id = typeof created.targetId === "string" ? created.targetId : "";
+      if (!id) throw new Error("Chrome did not open a tab.");
+      // Claimed, so tab tracking leaves it to this window.
+      chrome.claimed.add(id);
+      session.tabs.set(id, { id, url, title: "" });
+      this.emitTabs(session);
+      await this.activateTab(session, id);
+    });
+  }
+
+  /** Files downloaded in this browser, newest last. */
+  downloads(browserId: string): BrowserDownload[] {
+    return this.require(browserId).downloads;
   }
 
   /**
@@ -2797,7 +3114,7 @@ export class BrowserSessionManager {
     ref: string,
   ): Promise<{ ref: string; frame: PageFrame; frames?: Map<string, PageFrame> }> {
     const safeRef = String(ref).trim();
-    if (!/^sa-[1-9][0-9]{0,3}$/.test(safeRef)) throw new Error("Browser element reference is invalid. Refresh the snapshot.");
+    if (!/^sa-[1-9][0-9]{0,6}$/.test(safeRef)) throw new Error("Browser element reference is invalid. Refresh the snapshot.");
     const unavailable = new Error("Browser element is no longer available. Refresh the snapshot.");
     const tagged = session.refFrames.get(safeRef);
     if (!tagged) throw unavailable;
@@ -2889,7 +3206,7 @@ export class BrowserSessionManager {
     const exception = runtimeExceptionDescription(result);
     if (exception) throw new Error(`The browser page did not allow clipboard access: ${exception}`);
     const text = readStringResult(result);
-    if (text.length > 65_536) throw new Error("Browser clipboard text is too large.");
+    if (text.length > MAX_CLIPBOARD_READ) throw new Error("Browser clipboard text is too large.");
     this.touch(session);
     return text;
   }
@@ -3107,29 +3424,16 @@ export class BrowserSessionManager {
   }
 
   private async pressKey(session: RunningBrowserSession, rawKey: string): Promise<void> {
-    const key = String(rawKey || "").trim().toUpperCase();
-    const definitions: Record<string, { key: string; code: string; windowsVirtualKeyCode: number; modifiers?: number; text?: string; commands?: string[] }> = {
-      ENTER: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 },
-      TAB: { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
-      BACKSPACE: { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 },
-      ESCAPE: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
-      SPACE: { key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " },
-      PAGEUP: { key: "PageUp", code: "PageUp", windowsVirtualKeyCode: 33 },
-      PAGEDOWN: { key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34 },
-      END: { key: "End", code: "End", windowsVirtualKeyCode: 35 },
-      HOME: { key: "Home", code: "Home", windowsVirtualKeyCode: 36 },
-      ARROWLEFT: { key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37 },
-      ARROWUP: { key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38 },
-      ARROWRIGHT: { key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 },
-      ARROWDOWN: { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 },
-      // Chrome on macOS selects all only when the command is named.
-      "CTRL+A": { key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2, ...(process.platform === "darwin" ? { commands: ["selectAll"] } : {}) },
+    const { key, code, modifiers, text } = parseAgentKey(rawKey);
+    const command = macEditingCommand(key, modifiers);
+    const event = {
+      key, code, modifiers, windowsVirtualKeyCode: virtualKeyCode(code, key),
+      ...(command ? { commands: [command] } : {}),
     };
-    const definition = definitions[key];
-    if (!definition) throw new Error(`Supported browser keys are ${BROWSER_KEYS}.`);
-    const { text, commands, ...keyUp } = definition;
-    await this.dispatchInput(session, "Input.dispatchKeyEvent", { type: "keyDown", ...definition });
-    await this.dispatchInput(session, "Input.dispatchKeyEvent", { type: "keyUp", ...keyUp });
+    await this.dispatchInput(session, "Input.dispatchKeyEvent", {
+      type: text ? "keyDown" : "rawKeyDown", ...event, ...(text ? { text, unmodifiedText: text } : {}),
+    });
+    await this.dispatchInput(session, "Input.dispatchKeyEvent", { type: "keyUp", key, code, modifiers, windowsVirtualKeyCode: event.windowsVirtualKeyCode });
     this.touch(session);
   }
 

@@ -2,6 +2,7 @@ import * as crypto from "crypto";
 import { z } from "zod";
 import { isRecord, unknownArray, errorMessage } from "./value-guards";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import type { Backend, CodexDriver, HistoryEntry, ServerMessage } from "./protocol";
 import { generateKokoroAudio } from "./kokoro-tts";
@@ -61,9 +62,10 @@ import {
   browserSessionManager,
   normalizeBrowserProfile,
   normalizeBrowserUrl,
+  type BrowserDownload,
   type BrowserSessionSummary,
-  type BrowserSnapshot,
 } from "./browser-session-manager";
+import { formatBrowserSnapshot, formatSnapshotChanges, shortUrl } from "./browser-tool-format";
 
 export interface AppToolContext {
   getSessionId(): string;
@@ -115,20 +117,26 @@ export interface McpMediaResult {
   isError?: boolean;
 }
 
-export const BROWSER_SESSION_DESCRIPTION = "Open and control a persistent isolated browser profile. Open adds a browser button to the phone session header without adding a transcript card; show deliberately sends a card. Snapshot lists the page text and its controls with refs, including those in embedded frames and web components; click, hover, type and select take those refs. Navigate, click, key, back and forward wait for the page to load and report where it ended up. Type replaces a field's text, or adds to it with append, and reports what the field holds. For a password or other credential, pass secret_file with a path from the secret inventory instead of text, so the value is typed without entering the conversation. Choose native dropdown options with select. When the page waits on something, such as a dialog, file chooser, date or color picker, or a sign-in, results say so; answer it with respond. Wait pauses until text appears on the page. When a control is missing from the snapshot, screenshot returns an image of the viewport and tap clicks at x, y in that image's pixels. Use clipboard_read only for non-sensitive text because it returns the value to the agent; clipboard_to_secret saves the clipboard to secure storage without returning it. Use clear only when the user explicitly asks to delete a saved browser profile. The user's own browsers run on the profile named default, which holds their everyday sign-ins; open it only when the user wants those. List returns saved profiles and open browsers. A browser the user opened in this chat can be controlled by its ID or profile name.";
+export const BROWSER_SESSION_DESCRIPTION = "Open and control a persistent isolated browser profile. Open adds a browser button to the phone session header without adding a transcript card; show deliberately sends a card. Snapshot lists the page text and its controls with refs, including those in embedded frames and web components; find narrows it to matching lines. A control keeps its ref while it stays on the page, so refs from an earlier snapshot still work after the page changes. Open, navigate, click, hover, type, select, tap, key, scroll, respond, wait, new_tab and switch_tab wait for the page, then report where it ended up and what changed since the last snapshot: lines that appeared (+), went away (-) or changed (~), or the whole snapshot on a new page. So there is no need to snapshot after an action. Set report to snapshot for the whole page or none to skip it. Type replaces a field's text, or adds to it with append, and submit presses Enter after. For a password or other credential, pass secret_file with a path from the secret inventory instead of text, so the value is typed without entering the conversation. Choose native dropdown options with select. Key takes shortcuts such as Ctrl+V or Ctrl+Home. Evaluate runs JavaScript in the page and returns the result as JSON: an expression, or statements with return; with ref, the element is el. Use it to read or change what controls cannot reach, such as spreadsheet cells or the full URL. Tabs lists the browser's tabs; new_tab, switch_tab and close_tab manage them. Downloads are saved to a folder on this computer and results name the file; downloads lists them. When the page waits on something, such as a dialog, file chooser, date or color picker, or a sign-in, results say so; answer it with respond. Wait pauses until text appears on the page. When a control is missing from the snapshot, screenshot returns an image of the viewport and tap clicks at x, y in that image's pixels. Use clipboard_read only for non-sensitive text because it returns the value to the agent; long text comes back as a file path. clipboard_to_secret saves the clipboard to secure storage without returning it. Use clear only when the user explicitly asks to delete a saved browser profile. The user's own browsers run on the profile named default, which holds their everyday sign-ins; open it only when the user wants those. List returns saved profiles and open browsers. A browser the user opened in this chat can be controlled by its ID or profile name.";
 
 export const BROWSER_SESSION_INPUT = {
   action: z.enum([
     "open", "show", "list", "status", "snapshot", "screenshot", "navigate", "back", "forward",
-    "click", "hover", "type", "select", "tap", "key", "scroll", "respond", "wait",
+    "click", "hover", "type", "select", "tap", "key", "scroll", "respond", "wait", "evaluate",
+    "tabs", "new_tab", "switch_tab", "close_tab", "downloads",
     "clipboard_read", "clipboard_write", "clipboard_to_secret", "close", "clear",
   ]),
   profile: z.string().optional().describe("Profile name for open and clear, for example google-play-william, or default for the user's everyday profile. Other actions also take a browser ID from list."),
-  url: z.string().optional().describe("HTTP or HTTPS URL for open or navigate"),
+  url: z.string().optional().describe("HTTP or HTTPS URL for open, navigate or new_tab"),
   label: z.string().optional().describe("User-facing profile label used when opening"),
-  ref: z.string().optional().describe("Element ref returned by snapshot"),
+  ref: z.string().optional().describe("Element ref returned by snapshot. For evaluate, the element the script gets as el."),
   text: z.string().optional().describe("Text to type, the option label or value for select, the answer for respond (prompt text, picker value, dropdown option, or sign-in username), the text to wait for, or text to write to the browser clipboard"),
   append: z.boolean().optional().describe("For type: add to the end of the field instead of replacing its text"),
+  submit: z.boolean().optional().describe("For type: press Enter after typing"),
+  script: z.string().optional().describe("For evaluate: JavaScript to run in the page. An expression, or statements that return a value. Promises are awaited."),
+  find: z.string().optional().describe("For snapshot: only list text lines and controls matching this case-insensitive regular expression"),
+  report: z.enum(["changes", "snapshot", "none"]).optional().describe("What actions report about the page after acting: what changed since the last snapshot (default), the whole snapshot, or nothing"),
+  tab: z.number().int().min(1).optional().describe("For switch_tab and close_tab: the tab's number from tabs. close_tab defaults to the current tab."),
   secret_file: z.string().optional().describe("For type and respond: path of a stored secret from the secret inventory. Its value is typed, or used as the sign-in password, without being returned."),
   accept: z.boolean().optional().describe("For respond: false dismisses or cancels; defaults to true"),
   files: z.array(z.string()).optional().describe("For respond to a file chooser: absolute paths of files on this computer"),
@@ -159,47 +167,31 @@ function readSecretForBrowser(ctx: Pick<AppToolContext, "getSessionId" | "getCwd
 
 /** Where the page is after an action, and what it waits on. */
 function pageStateText(state: { url: string; title: string; prompt?: string }): string {
-  return [`Now at ${state.url}${state.title ? ` (${state.title})` : ""}.`, state.prompt].filter(Boolean).join("\n");
+  return [`Now at ${shortUrl(state.url)}${state.title ? ` (${state.title})` : ""}.`, state.prompt].filter(Boolean).join("\n");
+}
+
+/** Clipboard text longer than this comes back as a file instead of in the result. */
+const CLIPBOARD_RESULT_LIMIT = 65_536;
+
+/** Whether two field texts match once runs of whitespace count as one space. */
+function sameText(a: string, b: string): boolean {
+  const flat = (value: string) => value.replace(/\s+/g, " ").trim();
+  return flat(a) === flat(b);
 }
 
 /**
- * A snapshot as plain lines: the page text, then one line per control. Far
- * smaller than the JSON, and refs, names and states read at a glance.
+ * What type reports about the field afterwards. Rich editors return their
+ * text with paragraph breaks the typed text did not have, so text that
+ * matches apart from whitespace is reported as a match, not echoed.
  */
-export function formatBrowserSnapshot(snapshot: BrowserSnapshot): string {
-  const origin = (() => {
-    try { return new URL(snapshot.url).origin; } catch { return ""; }
-  })();
-  const shortHref = (href: string) => {
-    if (href.startsWith("javascript:")) return "";
-    return origin && href.startsWith(origin + "/") ? href.slice(origin.length) : href;
-  };
-  const kinds: Record<string, string> = { a: "link", select: "dropdown", textarea: "textarea", body: "editor" };
-  const kindOf = (element: BrowserSnapshot["elements"][number]) =>
-    element.role ?? (element.tag === "input" ? element.type || "text" : kinds[element.tag] ?? element.tag);
-  const lines = [`URL: ${snapshot.url}`, `Title: ${snapshot.title}`];
-  if (snapshot.prompt) lines.push(`Waiting: ${snapshot.prompt}`);
-  for (const frame of snapshot.frames) lines.push(`Frame ${frame.frame}: ${frame.url}`);
-  lines.push("", "Text:", snapshot.text.trim(), "", "Controls:");
-  for (const element of snapshot.elements) {
-    const href = element.href ? shortHref(element.href) : "";
-    lines.push([
-      element.ref,
-      element.frame ? `[frame ${element.frame}]` : "",
-      kindOf(element),
-      element.name ? JSON.stringify(element.name) : "",
-      // A checkbox's value is the form value it submits, usually "on", not its state.
-      element.value && element.checked === undefined ? `= ${JSON.stringify(element.value)}` : "",
-      element.checked === undefined ? "" : element.checked ? "[checked]" : "[unchecked]",
-      element.pressed ? "[pressed]" : "",
-      element.expanded === undefined ? "" : element.expanded ? "[expanded]" : "[collapsed]",
-      element.disabled ? "[disabled]" : "",
-      href ? `-> ${href}` : "",
-      element.options ? `options: ${element.options.join(" | ")}` : "",
-    ].filter(Boolean).join(" "));
+function typedFieldText(value: string | undefined, typed: string, append: boolean): string {
+  if (value === undefined) return "Typed, but the page replaced the field afterwards, so its text could not be read back.";
+  if (!typed && !append) return value ? `Cleared, but the field holds ${JSON.stringify(value)}.` : "Cleared the field.";
+  const flat = (text: string) => text.replace(/\s+/g, " ").trim();
+  if (append ? flat(value).endsWith(flat(typed)) : sameText(value, typed)) {
+    return append ? "Typed. The field ends with the typed text." : "Typed. The field holds the typed text.";
   }
-  if (!snapshot.elements.length) lines.push("(none)");
-  return lines.join("\n");
+  return `Typed. The field now holds ${JSON.stringify(value)}.`;
 }
 
 function publishBrowserSessionState(
@@ -262,225 +254,20 @@ export async function handleBrowserSessionTool(
   ctx: AppToolContext,
   args: BrowserSessionToolArgs,
 ): Promise<McpMediaResult> {
+  let browser: string | undefined;
   try {
-    if (args.action === "list") {
-      await browserSessionManager.checkResponding();
-      const listing = { profiles: browserSessionManager.list(), browsers: browserSessionManager.active() };
-      return { content: [{ type: "text", text: JSON.stringify(listing, null, 2) }] };
-    }
-
-    const named = String(args.profile || "").trim();
-    if (!named) throw new Error("BrowserSession requires a profile for this action.");
-    // Open and clear take a profile name. Everything else acts on a browser:
-    // this chat's own one on that profile, or the browser with that ID.
-    const profile = args.action === "open" || args.action === "clear"
-      ? named
-      : browserSessionManager.resolve(named, ctx.getSessionId());
-
-    switch (args.action) {
-      case "open": {
-        if (!args.url) throw new Error("BrowserSession open requires a URL.");
-        const sessionId = ctx.getSessionId();
-        const session = await browserSessionManager.open(profile, args.url, {
-          ...(args.label ? { label: args.label } : {}),
-          ...(sessionId ? { sessionId } : {}),
-          reuse: true,
-        });
-        publishBrowserSessionState(ctx, session, args.url, true);
-        return {
-          content: [{
-            type: "text",
-            text: `Browser ${session.profile} (profile ${session.browserProfile}) is open at ${session.url || args.url}. The active browser button is available in the phone session header. Use the show action only when a transcript card is useful. The user must enter passwords and MFA in the protected phone browser.`,
-          }],
-        };
-      }
-      case "show": {
-        const session = await browserSessionManager.status(profile);
-        publishBrowserSessionState(ctx, session, session.url || "https://localhost/", true);
-        publishBrowserSessionCard(ctx, session, session.url || "https://localhost/");
-        return {
-          content: [{
-            type: "text",
-            text: `A protected browser card for ${session.label} was sent to the phone.`,
-          }],
-        };
-      }
-      case "status": {
-        const session = await browserSessionManager.status(profile);
-        publishBrowserSessionState(ctx, session, session.url || args.url || "https://localhost/", true);
-        const prompt = browserSessionManager.pendingPrompt(profile);
-        return { content: [{ type: "text", text: JSON.stringify(prompt ? { ...session, waiting: prompt } : session, null, 2) }] };
-      }
-      case "snapshot":
-        return { content: [{ type: "text", text: formatBrowserSnapshot(await browserSessionManager.snapshot(profile)) }] };
-      case "screenshot": {
-        const frame = await browserSessionManager.frame(profile);
-        return {
-          content: [
-            { type: "image", data: frame.imageBase64, mimeType: frame.mimeType },
-            {
-              type: "text",
-              text: `Viewport ${frame.width}x${frame.height} at ${frame.url}. Tap takes x and y in these image pixels.`,
-            },
-          ],
-        };
-      }
-      case "navigate":
-        if (!args.url) throw new Error("BrowserSession navigate requires a URL.");
-        await browserSessionManager.navigate(profile, args.url);
-        return { content: [{ type: "text", text: pageStateText(await browserSessionManager.pageState(profile, 15_000)) }] };
-      case "back":
-      case "forward":
-        await browserSessionManager.phoneInput(profile, { action: args.action });
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        return { content: [{ type: "text", text: pageStateText(await browserSessionManager.pageState(profile)) }] };
-      case "click":
-        if (!args.ref) throw new Error("BrowserSession click requires an element ref from snapshot.");
-        await browserSessionManager.click(profile, args.ref);
-        // Let a navigation or dialog the click starts begin before reporting.
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        return { content: [{ type: "text", text: `Clicked. ${pageStateText(await browserSessionManager.pageState(profile))}` }] };
-      case "hover":
-        if (!args.ref) throw new Error("BrowserSession hover requires an element ref from snapshot.");
-        await browserSessionManager.hover(profile, args.ref);
-        break;
-      case "type": {
-        if (!args.ref) throw new Error("BrowserSession type requires an element ref from snapshot.");
-        const secret = args.secret_file ? readSecretForBrowser(ctx, args.secret_file) : undefined;
-        const text = secret ?? args.text;
-        if (typeof text !== "string") throw new Error("BrowserSession type requires text or secret_file.");
-        const value = await browserSessionManager.type(profile, args.ref, text, { append: args.append });
-        return {
-          content: [{
-            type: "text",
-            text: secret !== undefined
-              ? "Typed the secret. Its value was not returned."
-              : `Typed. The field now holds ${JSON.stringify(value)}.`,
-          }],
-        };
-      }
-      case "respond": {
-        await browserSessionManager.respond(profile, {
-          accept: args.accept !== false,
-          ...(args.text !== undefined ? { text: args.text } : {}),
-          ...(args.files ? { files: args.files } : {}),
-          ...(args.secret_file ? { password: readSecretForBrowser(ctx, args.secret_file) } : {}),
-        });
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        return { content: [{ type: "text", text: `Answered. ${pageStateText(await browserSessionManager.pageState(profile))}` }] };
-      }
-      case "wait": {
-        if (!args.text) throw new Error("BrowserSession wait requires the text to wait for.");
-        const seconds = args.timeout_seconds ?? 10;
-        const found = await browserSessionManager.waitForText(profile, args.text, seconds * 1000);
-        const prompt = browserSessionManager.pendingPrompt(profile);
-        const outcome = found
-          ? `${JSON.stringify(args.text)} is on the page.`
-          : `${JSON.stringify(args.text)} did not appear within ${seconds}s.`;
-        return { content: [{ type: "text", text: [outcome, prompt].filter(Boolean).join("\n") }] };
-      }
-      case "tap":
-        if (typeof args.x !== "number" || typeof args.y !== "number") {
-          throw new Error("BrowserSession tap requires x and y from a screenshot.");
-        }
-        await browserSessionManager.tap(profile, args.x, args.y);
-        break;
-      case "key":
-        if (!args.key) throw new Error("BrowserSession key requires a supported key.");
-        await browserSessionManager.key(profile, args.key);
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        return { content: [{ type: "text", text: `Pressed ${args.key}. ${pageStateText(await browserSessionManager.pageState(profile))}` }] };
-      case "scroll":
-        await browserSessionManager.scroll(profile, Number(args.delta_y || 0));
-        break;
-      case "clipboard_read": {
-        const text = await browserSessionManager.readClipboard(profile);
-        return {
-          content: [{
-            type: "text",
-            text: JSON.stringify({ profile, text }),
-          }],
-        };
-      }
-      case "clipboard_write":
-        if (typeof args.text !== "string") {
-          throw new Error("BrowserSession clipboard_write requires text.");
-        }
-        await browserSessionManager.writeClipboard(profile, args.text);
-        return {
-          content: [{
-            type: "text",
-            text: `Browser profile ${profile} clipboard updated.`,
-          }],
-        };
-      case "clipboard_to_secret": {
-        const secretLabel = String(args.secret_label || "").trim();
-        if (!secretLabel) {
-          throw new Error("BrowserSession clipboard_to_secret requires secret_label.");
-        }
-        const value = await browserSessionManager.readClipboard(profile);
-        if (!value) throw new Error("Browser clipboard is empty.");
-        const saved = saveSecureInput({
-          label: secretLabel,
-          value,
-          scope: args.secret_scope,
-          envHint: args.secret_env_hint,
-          sessionId: ctx.getSessionId(),
-          cwd: ctx.getCwd?.(),
-        });
-        let clipboardCleared = false;
-        if (args.clear_clipboard !== false) {
-          try {
-            await browserSessionManager.writeClipboard(profile, "");
-            clipboardCleared = true;
-          } catch {}
-        }
-        return {
-          content: [{
-            type: "text",
-            text: [
-              "Browser clipboard saved directly to secure storage.",
-              `Label: ${saved.label}`,
-              `Secret ID: ${saved.secretId}`,
-              `Scope: ${saved.scope}`,
-              `File path: ${saved.filePath}`,
-              `Suggested env var: ${saved.envHint}`,
-              `Browser clipboard cleared: ${clipboardCleared ? "yes" : "no"}`,
-              "The secret value was not returned to the agent or written to session history.",
-            ].join("\n"),
-          }],
-        };
-      }
-      case "close": {
-        let session: BrowserSessionSummary = {
-          profile,
-          label: args.label || profile,
-          running: false,
-        };
-        try {
-          session = await browserSessionManager.status(profile);
-        } catch {}
-        await browserSessionManager.close(profile);
-        publishBrowserSessionState(ctx, session, session.url || args.url || "https://localhost/", false);
-        return { content: [{ type: "text", text: `Browser ${profile} was closed. Its profile and sign-ins stay saved.` }] };
-      }
-      case "clear": {
-        const windows = browserSessionManager.active()
-          .filter((browser) => browser.browserProfile === normalizeBrowserProfile(profile));
-        if (windows.some((browser) => browser.sessionId && browser.sessionId !== ctx.getSessionId())) {
-          throw new Error(`Browser profile ${profile} is open in another chat. Close it there first.`);
-        }
-        await browserSessionManager.clear(profile);
-        for (const browser of windows) {
-          publishBrowserSessionState(ctx, browser, browser.url || "https://localhost/", false);
-        }
-        return { content: [{ type: "text", text: `Browser profile ${profile} and its saved browsing state were deleted.` }] };
-      }
-    }
-
-    return { content: [{ type: "text", text: `Browser profile ${profile} accepted ${args.action}.` }] };
+    const result = await runBrowserSessionAction(ctx, args, (id) => { browser = id; });
+    if (!browser) return result;
+    const id = browser;
+    // Name downloads that finished since the last result, then keep typed secrets out of everything.
+    const notes = browserDownloadNotes(id);
+    const content = result.content.map((part) => part.type === "text"
+      ? { ...part, text: browserSessionManager.redact(id, part.text) }
+      : part);
+    return { ...result, content: notes ? [...content, { type: "text", text: notes }] : content };
   } catch (error) {
-    const message = error instanceof Error ? errorMessage(error) : "Browser session operation failed.";
+    const raw = error instanceof Error ? errorMessage(error) : "Browser session operation failed.";
+    const message = browser ? browserSessionManager.redact(browser, raw) : raw;
     if (args.action === "open"
       && args.url
       && /No supported Chrome, Chromium, or Edge installation was found/.test(message)) {
@@ -501,6 +288,311 @@ export async function handleBrowserSessionTool(
       content: [{ type: "text", text: message }],
       isError: true,
     };
+  }
+}
+
+/** Finished and canceled downloads no result has mentioned yet, as one line each. */
+function browserDownloadNotes(browser: string): string {
+  let downloads: BrowserDownload[];
+  try { downloads = browserSessionManager.downloads(browser); } catch { return ""; }
+  const lines: string[] = [];
+  for (const download of downloads) {
+    if (download.reported || download.state === "downloading") continue;
+    download.reported = true;
+    lines.push(download.state === "completed"
+      ? `Downloaded ${download.name} to ${download.path ?? "the downloads folder"}.`
+      : `The download of ${download.name} was canceled.`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Runs one BrowserSession action. [onBrowser] learns which browser it acts
+ * on as soon as that is known, so the caller can redact and add notes even
+ * when the action fails.
+ */
+async function runBrowserSessionAction(
+  ctx: AppToolContext,
+  args: BrowserSessionToolArgs,
+  onBrowser: (id: string) => void,
+): Promise<McpMediaResult> {
+  const text = (...lines: string[]): McpMediaResult => ({ content: [{ type: "text", text: lines.filter(Boolean).join("\n") }] });
+  if (args.action === "list") {
+    await browserSessionManager.checkResponding();
+    const listing = { profiles: browserSessionManager.list(), browsers: browserSessionManager.active() };
+    return text(JSON.stringify(listing, null, 2));
+  }
+
+  const named = String(args.profile || "").trim();
+  if (!named) throw new Error("BrowserSession requires a profile for this action.");
+  // Open and clear take a profile name. Everything else acts on a browser:
+  // this chat's own one on that profile, or the browser with that ID.
+  const profile = args.action === "open" || args.action === "clear"
+    ? named
+    : browserSessionManager.resolve(named, ctx.getSessionId());
+  if (args.action !== "open" && args.action !== "clear") onBrowser(profile);
+
+  /**
+   * The result of an action: [lead], where the page ended up, and what
+   * changed since the last snapshot, after the page settles.
+   */
+  const afterAction = async (lead: string, browser = profile, loadMs = 10_000): Promise<McpMediaResult> => {
+    const state = await browserSessionManager.pageState(browser, loadMs);
+    const report = args.report ?? "changes";
+    if (report === "none" || state.prompt) return text(lead, pageStateText(state));
+    await browserSessionManager.settle(browser);
+    try {
+      const before = browserSessionManager.lastSnapshot(browser);
+      const snapshot = await browserSessionManager.snapshot(browser);
+      const page = report === "snapshot"
+        ? `Page snapshot:\n${formatBrowserSnapshot(snapshot)}`
+        : formatSnapshotChanges(before, snapshot);
+      return text(lead, pageStateText(state), page);
+    } catch (error) {
+      return text(lead, pageStateText(state), `The page could not be read yet: ${errorMessage(error)}`);
+    }
+  };
+  /** A short pause so a navigation or dialog the input starts has begun before reporting. */
+  const settleInput = () => new Promise((resolve) => setTimeout(resolve, 300));
+  const needRef = (action: string): string => {
+    if (!args.ref) throw new Error(`BrowserSession ${action} requires an element ref from snapshot.`);
+    return args.ref;
+  };
+  /** A tab number from tabs, or the current tab. */
+  const tabId = (number: number | undefined): string => {
+    const tabs = browserSessionManager.tabs(profile);
+    if (number === undefined) return tabs.find((tab) => tab.active)?.id ?? "";
+    const tab = tabs[number - 1];
+    if (!tab) throw new Error(`There is no tab ${number}. This browser has ${tabs.length} tab${tabs.length === 1 ? "" : "s"}.`);
+    return tab.id;
+  };
+
+  switch (args.action) {
+    case "open": {
+      if (!args.url) throw new Error("BrowserSession open requires a URL.");
+      const sessionId = ctx.getSessionId();
+      const session = await browserSessionManager.open(profile, args.url, {
+        ...(args.label ? { label: args.label } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        reuse: true,
+      });
+      onBrowser(session.profile);
+      publishBrowserSessionState(ctx, session, args.url, true);
+      return await afterAction(`Browser ${session.profile} (profile ${session.browserProfile}) is open.`, session.profile);
+    }
+    case "show": {
+      const session = await browserSessionManager.status(profile);
+      publishBrowserSessionState(ctx, session, session.url || "https://localhost/", true);
+      publishBrowserSessionCard(ctx, session, session.url || "https://localhost/");
+      return text(`A protected browser card for ${session.label} was sent to the phone.`);
+    }
+    case "status": {
+      const session = await browserSessionManager.status(profile);
+      publishBrowserSessionState(ctx, session, session.url || args.url || "https://localhost/", true);
+      const prompt = browserSessionManager.pendingPrompt(profile);
+      return text(JSON.stringify(prompt ? { ...session, waiting: prompt } : session, null, 2));
+    }
+    case "snapshot": {
+      const before = browserSessionManager.lastSnapshot(profile);
+      const snapshot = await browserSessionManager.snapshot(profile);
+      const formatted = formatBrowserSnapshot(snapshot, args.find);
+      // The agent already has an identical full snapshot, so say so instead of repeating it.
+      if (!args.find && before && formatBrowserSnapshot(before) === formatted) {
+        return text("The page has not changed since the last snapshot.");
+      }
+      return text(formatted);
+    }
+    case "screenshot": {
+      const frame = await browserSessionManager.frame(profile);
+      return {
+        content: [
+          { type: "image", data: frame.imageBase64, mimeType: frame.mimeType },
+          {
+            type: "text",
+            text: `Viewport ${frame.width}x${frame.height} at ${shortUrl(frame.url)}. Tap takes x and y in these image pixels.`,
+          },
+        ],
+      };
+    }
+    case "navigate":
+      if (!args.url) throw new Error("BrowserSession navigate requires a URL.");
+      await browserSessionManager.navigate(profile, args.url);
+      return await afterAction("", profile, 15_000);
+    case "back":
+    case "forward":
+      await browserSessionManager.phoneInput(profile, { action: args.action });
+      await settleInput();
+      return await afterAction("");
+    case "click":
+      await browserSessionManager.click(profile, needRef("click"));
+      await settleInput();
+      return await afterAction("Clicked.");
+    case "hover":
+      await browserSessionManager.hover(profile, needRef("hover"));
+      return await afterAction("Hovered.");
+    case "type": {
+      const ref = needRef("type");
+      const secret = args.secret_file ? readSecretForBrowser(ctx, args.secret_file) : undefined;
+      const typed = secret ?? args.text;
+      if (typeof typed !== "string") throw new Error("BrowserSession type requires text or secret_file.");
+      if (secret !== undefined) browserSessionManager.rememberSecret(profile, secret);
+      const value = await browserSessionManager.type(profile, ref, typed, { append: args.append, submit: args.submit });
+      const lead = secret !== undefined
+        ? "Typed the secret. Its value was not returned."
+        : typedFieldText(value, typed, Boolean(args.append));
+      if (args.submit) await settleInput();
+      return await afterAction(args.submit ? `${lead} Pressed Enter.` : lead);
+    }
+    case "select": {
+      if (typeof args.text !== "string") throw new Error("BrowserSession select requires text: the option's label or value.");
+      const chosen = await browserSessionManager.select(profile, needRef("select"), args.text);
+      return await afterAction(`Selected ${JSON.stringify(chosen.label)}.`);
+    }
+    case "respond": {
+      const password = args.secret_file ? readSecretForBrowser(ctx, args.secret_file) : undefined;
+      if (password !== undefined) browserSessionManager.rememberSecret(profile, password);
+      await browserSessionManager.respond(profile, {
+        accept: args.accept !== false,
+        ...(args.text !== undefined ? { text: args.text } : {}),
+        ...(args.files ? { files: args.files } : {}),
+        ...(password !== undefined ? { password } : {}),
+      });
+      await settleInput();
+      return await afterAction("Answered.");
+    }
+    case "wait": {
+      if (!args.text) throw new Error("BrowserSession wait requires the text to wait for.");
+      const seconds = args.timeout_seconds ?? 10;
+      const found = await browserSessionManager.waitForText(profile, args.text, seconds * 1000);
+      return await afterAction(found
+        ? `${JSON.stringify(args.text)} is on the page.`
+        : `${JSON.stringify(args.text)} did not appear within ${seconds}s.`);
+    }
+    case "tap":
+      if (typeof args.x !== "number" || typeof args.y !== "number") {
+        throw new Error("BrowserSession tap requires x and y from a screenshot.");
+      }
+      await browserSessionManager.tap(profile, args.x, args.y);
+      await settleInput();
+      return await afterAction("Tapped.");
+    case "key":
+      if (!args.key) throw new Error("BrowserSession key requires a supported key.");
+      await browserSessionManager.key(profile, args.key);
+      await settleInput();
+      return await afterAction(`Pressed ${args.key}.`);
+    case "scroll":
+      await browserSessionManager.scroll(profile, Number(args.delta_y || 0));
+      return await afterAction("Scrolled.");
+    case "evaluate": {
+      if (!args.script) throw new Error("BrowserSession evaluate requires a script.");
+      const value = await browserSessionManager.evaluate(profile, args.script, args.ref);
+      const limit = 20_000;
+      return text(value.length > limit
+        ? `${value.slice(0, limit)}\n(Result cut at ${limit} of ${value.length} characters. Return less, or a part at a time.)`
+        : value);
+    }
+    case "tabs":
+      return text(browserSessionManager.tabs(profile)
+        .map((tab, index) => `${index + 1}${tab.active ? " (current)" : ""}: ${tab.title || "(untitled)"} ${shortUrl(tab.url)}`)
+        .join("\n"));
+    case "new_tab":
+      if (!args.url) throw new Error("BrowserSession new_tab requires a URL.");
+      await browserSessionManager.newTab(profile, args.url);
+      return await afterAction("Opened a new tab.", profile, 15_000);
+    case "switch_tab":
+      if (args.tab === undefined) throw new Error("BrowserSession switch_tab requires tab, a number from tabs.");
+      await browserSessionManager.switchTab(profile, tabId(args.tab));
+      return await afterAction(`Switched to tab ${args.tab}.`);
+    case "close_tab": {
+      if (browserSessionManager.tabs(profile).length < 2) throw new Error("This is the browser's only tab. Use close to close the browser.");
+      await browserSessionManager.closeTab(profile, tabId(args.tab));
+      return text("Closed the tab.", pageStateText(await browserSessionManager.pageState(profile)));
+    }
+    case "downloads": {
+      const downloads = browserSessionManager.downloads(profile);
+      for (const download of downloads) if (download.state !== "downloading") download.reported = true;
+      return text(downloads.length
+        ? downloads.map((download) => `${download.name}: ${download.state}${download.path ? `, saved to ${download.path}` : ""}`).join("\n")
+        : "Nothing has been downloaded in this browser.");
+    }
+    case "clipboard_read": {
+      let clip = await browserSessionManager.readClipboard(profile);
+      // Excel Online puts a placeholder on the clipboard while it fetches the cells.
+      for (let attempt = 0; attempt < 10 && clip.startsWith("Retrieving data. Wait a few seconds"); attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        clip = await browserSessionManager.readClipboard(profile);
+      }
+      if (clip.length <= CLIPBOARD_RESULT_LIMIT) return text(JSON.stringify({ profile, text: clip }));
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "socketagent-clipboard-"));
+      const file = path.join(dir, "clipboard.txt");
+      fs.writeFileSync(file, browserSessionManager.redact(profile, clip), { mode: 0o600 });
+      return text(`The clipboard holds ${clip.length} characters, too many to return. They were saved to ${file}.`);
+    }
+    case "clipboard_write":
+      if (typeof args.text !== "string") {
+        throw new Error("BrowserSession clipboard_write requires text.");
+      }
+      await browserSessionManager.writeClipboard(profile, args.text);
+      return text(`Browser profile ${profile} clipboard updated.`);
+    case "clipboard_to_secret": {
+      const secretLabel = String(args.secret_label || "").trim();
+      if (!secretLabel) {
+        throw new Error("BrowserSession clipboard_to_secret requires secret_label.");
+      }
+      const value = await browserSessionManager.readClipboard(profile);
+      if (!value) throw new Error("Browser clipboard is empty.");
+      browserSessionManager.rememberSecret(profile, value);
+      const saved = saveSecureInput({
+        label: secretLabel,
+        value,
+        scope: args.secret_scope,
+        envHint: args.secret_env_hint,
+        sessionId: ctx.getSessionId(),
+        cwd: ctx.getCwd?.(),
+      });
+      let clipboardCleared = false;
+      if (args.clear_clipboard !== false) {
+        try {
+          await browserSessionManager.writeClipboard(profile, "");
+          clipboardCleared = true;
+        } catch {}
+      }
+      return text(
+        "Browser clipboard saved directly to secure storage.",
+        `Label: ${saved.label}`,
+        `Secret ID: ${saved.secretId}`,
+        `Scope: ${saved.scope}`,
+        `File path: ${saved.filePath}`,
+        `Suggested env var: ${saved.envHint}`,
+        `Browser clipboard cleared: ${clipboardCleared ? "yes" : "no"}`,
+        "The secret value was not returned to the agent or written to session history.",
+      );
+    }
+    case "close": {
+      let session: BrowserSessionSummary = {
+        profile,
+        label: args.label || profile,
+        running: false,
+      };
+      try {
+        session = await browserSessionManager.status(profile);
+      } catch {}
+      await browserSessionManager.close(profile);
+      publishBrowserSessionState(ctx, session, session.url || args.url || "https://localhost/", false);
+      return text(`Browser ${profile} was closed. Its profile and sign-ins stay saved.`);
+    }
+    case "clear": {
+      const windows = browserSessionManager.active()
+        .filter((browser) => browser.browserProfile === normalizeBrowserProfile(profile));
+      if (windows.some((browser) => browser.sessionId && browser.sessionId !== ctx.getSessionId())) {
+        throw new Error(`Browser profile ${profile} is open in another chat. Close it there first.`);
+      }
+      await browserSessionManager.clear(profile);
+      for (const browser of windows) {
+        publishBrowserSessionState(ctx, browser, browser.url || "https://localhost/", false);
+      }
+      return text(`Browser profile ${profile} and its saved browsing state were deleted.`);
+    }
   }
 }
 

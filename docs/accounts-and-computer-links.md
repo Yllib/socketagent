@@ -811,6 +811,24 @@ For kind `link`, the app sets up the link (below) first and then answers
     Plain questions still go to the agent that started the helper. An agent
     answers only its helper's questions, never those of a chat it started
     for the user or one the user detached.
+  - An agent starts a session in its own permission mode or a lower one.
+    The order, least to most permissive, is plan, default, acceptEdits, auto,
+    bypassPermissions, superYolo, the same on every backend, and it lives in
+    `permission-mode-cap.ts`. The cap is the live mode of the calling
+    session, read on the server when the call is made. One that cannot be
+    read counts as plan. A scheduled run that starts helpers is capped by
+    that run's own mode. Asking for a higher mode, an unknown one, or one the
+    backend does not have is refused, never lowered quietly. With no mode
+    asked for, the session gets its backend's usual mode when that is within
+    the cap, and otherwise the caller's mode or the nearest one below it
+    that the backend has. This covers AgentSession `start` for helpers, for
+    `standalone` chats and with `computer`, and the run a ScheduleTask call
+    creates. For `computer` the calling computer applies the cap before it
+    sends the request, and when it names no backend it uses only the modes
+    every backend has. A request arriving from a linked computer or an AI
+    client still follows that device's access settings. The cap applies when
+    a session starts. When the user later raises or lowers a session's mode
+    in the app, helpers already running keep the mode they started with.
   - `request_access {computer, access, reason}`: posts a `computer_access_request`
     card of kind `link` in the chat. When the user allows it, the app
     creates the link.

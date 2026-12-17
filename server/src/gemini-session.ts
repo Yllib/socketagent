@@ -1315,6 +1315,7 @@ export class GeminiSession {
       ),
       getCwd: () => this.cwd,
       getBackend: () => "gemini",
+      getPermissionMode: () => this.permissionMode,
       send: (msg) => this.send(msg),
       appendHistory: (entry) => {
         if (this.sessionId) return appendHistory(this.sessionId, entry);

@@ -1,6 +1,7 @@
 import type { CodexSession } from "./codex-session";
 import type { ClaudeSession } from "./claude-session";
 import type { GeminiSession } from "./gemini-session";
+import { backendHasPermissionMode } from "./permission-mode-cap";
 import { isRecord } from "./value-guards";
 import type {
   AgentEffort,
@@ -21,29 +22,6 @@ const ALL_EFFORTS = new Set<AgentEffort>([
 export function isClaudeEffort(value: unknown): value is Parameters<ClaudeSession["setEffort"]>[0] {
   return value === "low" || value === "medium" || value === "high" || value === "xhigh" || value === "max";
 }
-const CLAUDE_PERMISSION_MODES = new Set([
-  "plan",
-  "default",
-  "auto",
-  "acceptEdits",
-  "bypassPermissions",
-  "superYolo",
-]);
-// agy's modes are default, accept-edits and plan; the Yolo modes answer its prompts.
-const GEMINI_PERMISSION_MODES = new Set([
-  "plan",
-  "default",
-  "acceptEdits",
-  "bypassPermissions",
-  "superYolo",
-]);
-const CODEX_PERMISSION_MODES = new Set([
-  "plan",
-  "default",
-  "bypassPermissions",
-  "superYolo",
-]);
-
 type CommonSettingsMethod = "setModel" | "setEffort" | "setThinking" | "setPermissionMode";
 export type InitialSettingsSession =
   | Pick<ClaudeSession, CommonSettingsMethod | "setClaudeAutoCompact" | "setClaudeAutoCompactWindow">
@@ -127,10 +105,7 @@ export async function applyInitialSessionSettings(
   const permissionMode = typeof raw.permissionMode === "string"
     ? raw.permissionMode.trim()
     : "";
-  const allowedPermissionModes = backend === "claude"
-    ? CLAUDE_PERMISSION_MODES
-    : backend === "gemini" ? GEMINI_PERMISSION_MODES : CODEX_PERMISSION_MODES;
-  if (permissionMode && allowedPermissionModes.has(permissionMode)) {
+  if (backendHasPermissionMode(backend, permissionMode)) {
     await session.setPermissionMode(permissionMode);
     applied.permissionMode = permissionMode;
   }

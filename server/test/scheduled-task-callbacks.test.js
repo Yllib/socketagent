@@ -170,3 +170,43 @@ test('an in-session task sends its prompt to the session that scheduled it, with
   assert.match(sent[0],/See whether Dana replied$/);
   assert.equal(getScheduledTask(task.id).runs[0].callbackStatus,'delivered');
 });
+
+test('a scheduled run is capped at the permission mode of the session that schedules it', async () => {
+  /** @param {string | null} [mode] @returns {import('#server/app-tool-handlers').AppToolContext} */
+  const ctx = (mode) => ({getSessionId:()=>'scheduler', getBackend:()=>'claude', send:()=>{},
+    ...(mode === undefined ? {} : {getPermissionMode:()=>mode}),
+    getTtsEngine:()=>'system', getKokoroVoice:()=>'', getKokoroSpeed:()=>1});
+  /** @param {string} name @param {string} [permissionMode] */
+  const args = (name, permissionMode) => ({name, prompt:'Check', cwd:root,
+    scheduledTime:new Date(Date.now()+60000).toISOString(), ...(permissionMode ? {permissionMode} : {})});
+  /** @param {string} name */
+  const saved = (name) => listScheduledTasks().find(task => task.name === name);
+
+  const refused = await handleScheduleTaskTool(ctx('default'), args('cap-above', 'superYolo'));
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /Your session is in default mode\. A session you start may use default at most, not superYolo/);
+  assert.equal(saved('cap-above'), undefined, 'nothing was scheduled');
+
+  await handleScheduleTaskTool(ctx('bypassPermissions'), args('cap-equal', 'bypassPermissions'));
+  assert.equal(saved('cap-equal')?.permissionMode, 'bypassPermissions');
+  await handleScheduleTaskTool(ctx('bypassPermissions'), args('cap-lower', 'plan'));
+  assert.equal(saved('cap-lower')?.permissionMode, 'plan');
+
+  await handleScheduleTaskTool(ctx('bypassPermissions'), args('cap-usual'));
+  assert.ok(saved('cap-usual'));
+  assert.equal(saved('cap-usual')?.permissionMode, undefined, "Claude's usual mode is within the cap");
+  await handleScheduleTaskTool(ctx('acceptEdits'), args('cap-own'));
+  assert.equal(saved('cap-own')?.permissionMode, 'acceptEdits', "the run gets the scheduler's own mode");
+  await handleScheduleTaskTool(ctx('auto'), {...args('cap-codex'), backend:'codex'});
+  assert.equal(saved('cap-codex')?.permissionMode, 'default');
+
+  await handleScheduleTaskTool(ctx(), args('cap-unread'));
+  assert.equal(saved('cap-unread')?.permissionMode, 'plan', 'a mode that cannot be read counts as plan');
+  await handleScheduleTaskTool(ctx(null), args('cap-null'));
+  assert.equal(saved('cap-null')?.permissionMode, 'plan');
+
+  // A prompt sent into the session itself starts no run, so it carries no mode.
+  await handleScheduleTaskTool(ctx('default'), {...args('cap-in-session'), inSession:true});
+  assert.ok(saved('cap-in-session'));
+  assert.equal(saved('cap-in-session')?.permissionMode, undefined);
+});

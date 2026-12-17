@@ -3700,6 +3700,7 @@ export class ClaudeSession {
           ),
         getCwd: () => this.cwd,
         getBackend: () => "claude",
+        getPermissionMode: () => this.permissionMode,
         send: (msg) => this.send(msg),
         appendHistory: (entry) => {
           if (this.sessionId) return appendHistory(this.sessionId, entry);
@@ -3807,7 +3808,7 @@ export class ClaudeSession {
               backend: z.enum(BACKENDS).optional().describe("Agent provider. Defaults to Claude."),
               model: z.string().optional().describe("Provider model ID. Omit to use the provider default."),
               effort: z.enum(["minimal", "low", "medium", "high", "max", "xhigh", "ultra"]).optional().describe("Reasoning effort for the scheduled run."),
-              permissionMode: z.enum(["plan", "default", "auto", "acceptEdits", "bypassPermissions", "superYolo"]).optional().describe("Sandbox/permission mode for the scheduled run."),
+              permissionMode: z.enum(["plan", "default", "auto", "acceptEdits", "bypassPermissions", "superYolo"]).optional().describe("Sandbox/permission mode for the scheduled run. It cannot be above your own."),
               scheduledTime: z.string().describe("When to run the task, in ISO 8601 format (e.g. 2026-03-13T09:00:00)"),
               recurrenceType: z.enum(["once", "daily", "weekly", "monthly", "custom"]).optional().describe("How often to repeat. Default: once (no recurrence)"),
               customIntervalMs: z.number().optional().describe("Custom interval in milliseconds (custom only, at least 60000)"),
@@ -3863,7 +3864,7 @@ export class ClaudeSession {
               label: z.string().optional().describe("Short human-readable label for the delegated work"),
               model: z.string().optional().describe("Optional provider model ID for start"),
               effort: z.enum(["minimal", "low", "medium", "high", "max", "xhigh", "ultra"]).optional().describe("Optional reasoning effort for start"),
-              permissionMode: z.enum(["plan", "default", "auto", "acceptEdits", "bypassPermissions", "superYolo"]).optional().describe("Optional child permission mode"),
+              permissionMode: z.enum(["plan", "default", "auto", "acceptEdits", "bypassPermissions", "superYolo"]).optional().describe("Optional child permission mode. It cannot be above your own; left out, the child gets its usual mode or yours, whichever is lower."),
               lifetime: z.enum(["fleeting", "permanent"]).optional().describe(`Required for start. Use ${LIFETIME_GUIDANCE}`),
               standalone: z.boolean().optional().describe("For start, true when the user asked you to create a session for them to use, not a helper for your own work. It is a normal permanent chat at the top level of their list, its questions go to them, and lifetime is not needed. You still hear back when a prompt you sent it finishes."),
               computer: z.string().optional().describe("Run this action on a linked computer, by name or public key. See the Computers tool."),

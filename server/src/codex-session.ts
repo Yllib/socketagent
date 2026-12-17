@@ -4135,6 +4135,7 @@ export class CodexSession {
         ),
       getCwd: () => this.cwd,
       getBackend: () => "codex",
+      getPermissionMode: () => this.permissionMode,
       getCodexDriver: () => "app-server",
       send: (msg) => this.send(msg),
       appendHistory: (entry) => {

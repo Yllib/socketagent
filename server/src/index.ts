@@ -216,6 +216,7 @@ import {
 import {
   BUBBLED_PERMISSION_PREFIX, HelperPermissionCards, isBubbledPermissionQuestion, supervisorHoldsPermission, USER_DECIDES,
 } from "./helper-permissions";
+import { capAgentStartMode } from "./permission-mode-cap";
 import { createInteractiveRequestId } from "./interactive-request-id";
 import type { QuestionNotice } from "./interactive-answer";
 import { resolveDelegationSupervisorSessionId } from "./delegation-lineage";
@@ -3472,13 +3473,20 @@ async function manageAgentSession(
     ? getDelegatedAgent(id, supervisorSessionId)?.remoteComputer
     : undefined;
   const computer = args.computer || mirrored?.publicKey;
+  const defaultBackend = getSession(supervisorSessionId)?.backend || "claude";
+  if (args.action === "start") {
+    // An agent starts sessions in its own permission mode or a lower one,
+    // helpers and chats for the user alike. The cap is the live mode of the
+    // session making this call, which for a scheduled run is that run's own.
+    args = capAgentStartMode(args, supervisor.permissionMode, defaultBackend, computer);
+  }
   if (computer) return manageRemoteDelegation(supervisorSessionId, supervisor, { ...args, computer });
   const supervisorTurn = supervisor instanceof CodexSession ? supervisor.activeTurnLineage : null;
   return manageDelegatedAgents({
     supervisorSessionId,
     parentSessionId: supervisor.getSessionId()?.trim() || supervisorSessionId,
     defaultCwd: supervisor.getCwd(),
-    defaultBackend: getSession(supervisorSessionId)?.backend || "claude",
+    defaultBackend,
     ...(supervisorTurn ? { supervisorTurn } : {}),
     allowTranscriptRead: async (target) => transcriptAccessFor(supervisor).read(target),
   }, args);

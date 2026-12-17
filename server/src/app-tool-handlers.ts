@@ -54,6 +54,7 @@ import type {
 } from "./delegated-agent-types";
 import type { ComputersToolExecutor } from "./computers-tool";
 import { delegationsForChild } from "./delegated-agent-store";
+import { startPermissionMode } from "./permission-mode-cap";
 import {
   allowTranscriptRead, allowTranscriptSearch, searchDetail, sessionLabel, transcriptAccessGrants, TRANSCRIPT_ACCESS_DENIED,
   type TranscriptAccessChoice, type TranscriptAccessRequest,
@@ -79,6 +80,8 @@ export interface AppToolContext {
   getDelegationSupervisorSessionId?(): string;
   getCwd?(): string;
   getBackend?(): Backend;
+  /** This session's live permission mode. It caps the mode of anything the agent starts or schedules. */
+  getPermissionMode?(): string | null;
   getCodexDriver?(): CodexDriver;
   send(msg: ServerMessage): void;
   appendHistory?(entry: HistoryEntry): HistoryEntry | void;
@@ -1573,6 +1576,20 @@ export async function handleScheduleTaskTool(
 
   const recurrence = schedule.recurrence;
   const backend = args.backend || ctx.getBackend?.() || "claude";
+  // A scheduled run is a session this agent starts later, so it is capped at
+  // the agent's mode now. An in-session prompt starts no run and needs none.
+  let permissionMode: string | undefined;
+  if (args.permissionMode || !args.inSession) {
+    try {
+      permissionMode = startPermissionMode({
+        callerMode: ctx.getPermissionMode?.(),
+        backend,
+        requested: args.permissionMode,
+      });
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }] };
+    }
+  }
   const task: ScheduledTask = {
     id: crypto.randomUUID(),
     ...(args.name?.trim() ? { name: args.name.trim() } : {}),
@@ -1584,7 +1601,7 @@ export async function handleScheduleTaskTool(
       : {}),
     ...(args.model?.trim() ? { model: args.model.trim() } : {}),
     ...(args.effort ? { effort: args.effort } : {}),
-    ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
     scheduledTime: schedule.scheduledTime,
     createdAt: new Date().toISOString(),
     status: "pending",

@@ -2233,7 +2233,7 @@ async function runDurableMonitorPrompt(record: DurableMonitorRecord, text: strin
       await existing.injectMessage(text, "next");
       return;
     }
-    await existing.runQuery(text, record.sessionId);
+    await runAutomatedTurn(existing, record.sessionId, text);
     return;
   }
 
@@ -2264,7 +2264,7 @@ async function runDurableMonitorPrompt(record: DurableMonitorRecord, text: strin
   activeSessions.set(record.sessionId, session);
   try {
     assertSessionAutomationAllowed(record.sessionId, "Monitor output delivery");
-    await session.runQuery(text, record.sessionId);
+    await runAutomatedTurn(session, record.sessionId, text);
   } finally {
     const sid = session.getSessionId() || record.sessionId;
     if (activeSessions.get(sid) === session && !sessionShouldRemainPooled(session)) {
@@ -2525,6 +2525,9 @@ function trackSelfStartedDelegatedTurn(session: Session, sessionId: string, runn
 /**
  * Reports a finished turn of [sessionId] to the chats subscribed to it. A
  * subscriber whose own run covers the turn gets that run's report instead.
+ * Called where each kind of turn ends: a logical run for turns the user
+ * typed, runAutomatedTurn for reports and messages, finishDelegatedAgentTurn
+ * for turns a supervisor prompted. A turn that ends in two of them is told once.
  */
 function reportWatchedTurn(sessionId: string, startedAt: string, outcome: "completed" | "failed"): void {
   const owed = recordsOwedWatchedTurn(delegationsForChild(sessionId), startedAt);
@@ -2549,6 +2552,17 @@ function reportWatchedTurn(sessionId: string, startedAt: string, outcome: "compl
     console.log(`[DelegatedAgent] Watched turn of ${sessionId} reports to ${record.supervisorSessionId} run=${run.runId}`);
     void deliverDelegatedAgentReport(saved, run);
   }
+}
+
+/**
+ * Runs a turn nobody typed in an idle session: a report, another agent's
+ * message or monitor output. Such a turn opens no logical run, so its
+ * subscribers are told here.
+ */
+async function runAutomatedTurn(session: Session, sessionId: string, text: string): Promise<void> {
+  const startedAt = new Date().toISOString();
+  await session.runQuery(text, sessionId);
+  if (!shuttingDown) reportWatchedTurn(session.getSessionId() || sessionId, startedAt, "completed");
 }
 
 /** Computers action=subscribe: every turn [target] finishes reports to [subscriber] until it unsubscribes. */
@@ -2653,6 +2667,8 @@ function finishDelegatedAgentTurn(
   );
   const finishedRun = finished?.runs.find((candidate) => candidate.runId === runId);
   if (finished && finishedRun) void deliverDelegatedAgentReport(finished, finishedRun);
+  // The supervisor's run covers its own report. Other subscribers hear here.
+  if (childSessionId) reportWatchedTurn(childSessionId, run.startedAt, outcome);
 }
 
 function delegatedReportPrompt(record: DelegatedAgentRecord, run: DelegatedAgentRun): string {
@@ -2821,7 +2837,7 @@ async function runSessionReport(sessionId: string, text: string, messageId: stri
     } else if (existing.isCompacting === true) {
       throw new Error(`Supervisor session ${sessionId} is compacting`);
     } else {
-      await existing.runQuery(text, sessionId);
+      await runAutomatedTurn(existing, sessionId, text);
     }
     return;
   }
@@ -2855,7 +2871,7 @@ async function runSessionReport(sessionId: string, text: string, messageId: stri
     await initialization;
     delete supervisor._socketAgentInitialization;
     assertSessionAutomationAllowed(sessionId, reason);
-    await supervisor.runQuery(text, sessionId);
+    await runAutomatedTurn(supervisor, sessionId, text);
   } finally {
     delete supervisor._socketAgentInitialization;
     const sid = supervisor.getSessionId() || sessionId;

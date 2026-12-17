@@ -794,6 +794,20 @@ For kind `link`, the app sets up the link (below) first and then answers
     and `source_id` reads use the same card and grants, and so does
     AgentSession tail on a session that is not the caller's helper.
     `subscribe` shows an Allow or Deny card for each new subscription.
+  - An agent follows every session it starts on this computer with
+    AgentSession, helper or `standalone`: the record starts with
+    `reportsAllTurns`, with no card, because the user decided that for
+    sessions an agent creates. `unsubscribe` turns it off and keeps the
+    reports for prompts the agent sends. Subscribing again asks with the
+    card. "Move out from under agent" also turns it off, since the user is
+    taking the session away. A start from a linked computer or an AI client
+    reports only the turns it prompted. Records made before this default are
+    not changed. A turn the agent prompted still gives one report: the run
+    covers it, so no second one is owed. Each other turn of the session gives
+    one, and so does the supervising session's own turn to the agent above
+    it, so a deep helper's turn wakes each agent above it once and stops at
+    the top. A session cannot subscribe to one that follows it, which would
+    never stop. A fleeting session that expired reports nothing.
   - A helper's permission card (a tool approval, or one of the transcript
     cards above) goes to whoever holds that permission. The server walks up
     the agents supervising the helper. The first that holds it is told and
@@ -801,7 +815,9 @@ For kind `link`, the app sets up the link (below) first and then answers
     holds a tool approval when its mode runs every call without asking
     (super yolo, or bypass on Codex and Gemini), a transcript read or search
     when it would get one without a card, and a subscription when it follows
-    that session itself. No agent holds an archive read, a Codex
+    that session by a subscription the user allowed on a card. Following a
+    session it started does not count, so a helper cannot follow its
+    supervisor's other helper on the supervisor's word. No agent holds an archive read, a Codex
     connected-app confirmation, or an MCP server's approve or decline
     request. When none holds it, the user gets the card in the
     top session and their answer there releases the helper; `answer` from an

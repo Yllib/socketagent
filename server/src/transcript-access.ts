@@ -235,8 +235,9 @@ export async function allowTranscriptSearch(
 
 /**
  * Decides one subscription to another session's finished turns. It asks every
- * time: no grant covers it, and the caller's own helper is not exempt, since
- * the subscription would outlive the user detaching that helper.
+ * time and no grant covers it. A session the caller started is followed from
+ * the start without coming here. Once the caller unsubscribed, or the user
+ * detached that session, subscribing again asks like any other.
  */
 export async function allowSubscription(
   host: Pick<TranscriptAccessHost, "ask">,

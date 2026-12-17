@@ -8,6 +8,7 @@ const {
   HelperPermissionCards, isBubbledPermissionQuestion, routeHelperPermission, runsEveryToolCall, supervisorHoldsPermission,
 } = require("#server/helper-permissions");
 const { waitForInteractiveAnswer } = require("#server/interactive-answer");
+const { isRequestedSubscription } = require("#server/session-subscriptions");
 const { TranscriptAccessGrants } = require("#server/transcript-access");
 
 /** @typedef {import("#server/delegated-agent-types").DelegatedAgentRecord} DelegatedAgentRecord */
@@ -365,12 +366,14 @@ test("what a supervisor holds: its mode for tool calls, its grants and its own s
 });
 
 test("a helper's subscription to its supervisor's other helper goes to the user, not to the supervisor", async () => {
-  const records = [record("boss", "a"), record("boss", "b")];
+  // The supervisor follows both helpers by default, as it does every session it starts.
+  const records = [record("boss", "a", { reportsAllTurns: true }), record("boss", "b", { reportsAllTurns: true })];
   /** @type {import("#server/helper-permissions").SupervisorPermissions} */
   const own = {
     grants: newGrants(),
     delegationsForChild: (sessionId) => records.filter((entry) => entry.childSessionId === sessionId),
-    subscribed: () => false,
+    subscribed: (supervisor, target) => isRequestedSubscription(
+      records.find((entry) => entry.supervisorSessionId === supervisor && entry.childSessionId === target)),
     permissionMode: () => ({ backend: "codex", mode: "superYolo" }),
   };
   const { cards, told, shown } = setup(records, { holds: (supervisor, permission) => supervisorHoldsPermission(own, supervisor, permission) });
@@ -379,7 +382,7 @@ test("a helper's subscription to its supervisor's other helper goes to the user,
 
   assert.equal(cards.opened(helper, "a", records[0], question), "silent");
   await tick();
-  assert.equal(told.length, 0, "the supervisor reads b without a card, yet may not approve following it");
+  assert.equal(told.length, 0, "the supervisor reads b and follows it by default, yet may not approve following it");
   assert.equal(shown.length, 1);
   assert.equal(shown[0].sessionId, "boss");
   assert.throws(() => cards.answerAsSupervisor("boss", "transcript_access_9", ["Allow"]), /The user decides this one/);

@@ -93,7 +93,11 @@ export function runsEveryToolCall(backend: Backend, mode: string | null | undefi
 export interface SupervisorPermissions {
   grants: TranscriptAccessGrants;
   delegationsForChild(sessionId: string): DelegatedAgentRecord[];
-  /** Whether the supervisor is subscribed to every turn of the target. */
+  /**
+   * Whether the supervisor follows the target by a subscription it asked for
+   * and the user allowed on a card. The default one it has for a session it
+   * started does not count: see isRequestedSubscription.
+   */
   subscribed(supervisorSessionId: string, targetSessionId: string): boolean;
   /** The supervisor's backend and permission mode, when known. */
   permissionMode(sessionId: string): { backend: Backend; mode: string | null | undefined } | undefined;
@@ -120,9 +124,11 @@ export function supervisorHoldsPermission(
     case "transcript_search":
       return own.grants.canSearch(supervisor);
     case "subscribe":
-      // It must be following that session itself, which the user allowed on
-      // a card. Supervising the target is not enough: a subscription outlives
-      // the user detaching that helper. See allowSubscription.
+      // It must be following that session itself by a subscription the user
+      // allowed on a card. Having started the target is not enough, though it
+      // follows those by default: the user was never asked about them, and a
+      // subscription handed to another helper would outlive the user
+      // detaching the target.
       return own.subscribed(supervisor, permission.sessionId);
   }
 }

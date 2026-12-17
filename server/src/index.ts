@@ -208,7 +208,10 @@ import {
   updateDelegatedAgent,
   updateDelegatedAgentRun,
 } from "./delegated-agent-store";
-import { isHelperDelegation, recordsOwedWatchedTurn, subscriptionWouldLoop } from "./session-subscriptions";
+import {
+  detachedDelegationPatch, isHelperDelegation, isRequestedSubscription, recordsOwedWatchedTurn,
+  startedDelegationRecord, subscriptionWouldLoop,
+} from "./session-subscriptions";
 import {
   allowSubscription, allowTranscriptRead, allowTranscriptSearch, isTranscriptAccessQuestion, searchDetail, sessionLabel,
   transcriptAccessGrants, TRANSCRIPT_ACCESS_DENIED, type TranscriptAccessCaller, type TranscriptAccessHost,
@@ -2541,6 +2544,8 @@ function trackSelfStartedDelegatedTurn(session: Session, sessionId: string, runn
  * for turns a supervisor prompted. A turn that ends in two of them is told once.
  */
 function reportWatchedTurn(sessionId: string, startedAt: string, outcome: "completed" | "failed"): void {
+  // A session deleted under its last turn has nothing left to report.
+  if (!getSession(sessionId)) return;
   const owed = recordsOwedWatchedTurn(delegationsForChild(sessionId), startedAt);
   if (owed.length === 0) return;
   const finished = outcome === "completed"
@@ -2642,17 +2647,16 @@ function unsubscribeFromSession(subscriber: string, target: string): string {
 
 /**
  * Moves a helper out from under the agent that started it. It becomes a
- * normal chat of the user's, the same as one started with standalone: listed
- * at the top level, permanent, and its questions go to the user. The agent
+ * normal chat of the user's, listed at the top level, permanent, with its
+ * questions going to the user. The agent stops hearing its every turn. It
  * still hears back about prompts it sends, so a turn in flight is not lost.
  */
 function detachSessionFromSupervisor(sessionId: string): boolean {
   const info = getSession(sessionId);
   if (!info) return false;
   for (const record of delegationsForChild(sessionId)) {
-    if (isHelperDelegation(record)) {
-      updateDelegatedAgent(record.delegationId, { relation: "session", lifetime: "permanent" });
-    }
+    const patch = detachedDelegationPatch(record);
+    if (patch) updateDelegatedAgent(record.delegationId, patch);
   }
   delete info.delegatedBySessionId;
   delete info.delegationId;
@@ -2830,7 +2834,7 @@ const helperPermissionCards = new HelperPermissionCards({
   holds: (supervisor, permission) => supervisorHoldsPermission({
     grants: transcriptAccessGrants(),
     delegationsForChild,
-    subscribed: (subscriber, target) => getDelegatedAgent(target, subscriber)?.reportsAllTurns === true,
+    subscribed: (subscriber, target) => isRequestedSubscription(getDelegatedAgent(target, subscriber)),
     permissionMode: sessionPermissionMode,
   }, supervisor, permission),
   tellSupervisor: (sessionId, text, questionId) =>
@@ -3457,6 +3461,8 @@ interface DelegationScope {
    * settings instead and leaves this out.
    */
   allowTranscriptRead?(sessionId: string): Promise<boolean>;
+  /** Set for an agent on this computer. See StartedDelegation. */
+  followsStartedSessions?: boolean;
 }
 
 async function manageAgentSession(
@@ -3489,6 +3495,7 @@ async function manageAgentSession(
     defaultBackend,
     ...(supervisorTurn ? { supervisorTurn } : {}),
     allowTranscriptRead: async (target) => transcriptAccessFor(supervisor).read(target),
+    followsStartedSessions: true,
   }, args);
 }
 
@@ -3522,37 +3529,27 @@ async function manageDelegatedAgents(
     const now = new Date().toISOString();
     const baseLabel = args.label?.trim() || delegatedAgentPromptPreview(prompt).slice(0, 100) || `${backend} agent`;
     const label = scope.remoteSupervisor ? `${baseLabel} (from ${scope.remoteSupervisor.name})` : baseLabel;
-    const record = saveDelegatedAgent({
+    const record = saveDelegatedAgent(startedDelegationRecord({
       delegationId: crypto.randomUUID(),
-      ...(scope.parentSessionId ? { parentSessionId: scope.parentSessionId } : {}),
+      now,
       supervisorSessionId,
+      ...(scope.parentSessionId ? { parentSessionId: scope.parentSessionId } : {}),
       backend,
       cwd,
       label,
-      status: "starting",
-      createdAt: now,
-      updatedAt: now,
-      ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
-      ...((args.model || args.effort) ? {
-        agentSettings: {
-          ...(args.model ? { model: args.model.trim() } : {}),
-          ...(args.effort ? { effort: args.effort } : {}),
-        },
-      } : {}),
-      ...(args.standalone ? { relation: "session" as const } : {}),
-      // A caller without the field (an older linked computer) starts permanent,
-      // and so does a chat started for the user.
-      ...(args.lifetime === "fleeting" && !args.standalone ? { lifetime: "fleeting" as const } : {}),
+      args,
       ...(scope.remoteSupervisor ? { remoteSupervisor: scope.remoteSupervisor } : {}),
-      runs: [],
-    });
+      followsStartedSessions: scope.followsStartedSessions === true,
+    }));
     const started = await launchDelegatedAgentTurn(record, prompt, scope.supervisorTurn);
     return {
       action,
       delegation: started,
       message: args.standalone
         ? `${backend} session started for the user. It is a normal chat in their list, and its questions go to them.`
-          + " You hear back when a prompt you sent it finishes."
+          + (record.reportsAllTurns
+            ? ` You hear back about every turn it finishes, the user's included, until Computers action=unsubscribe session_id=<its session_id>.`
+            : " You hear back when a prompt you sent it finishes.")
         : args.lifetime === "fleeting"
         ? `Independent ${backend} agent started in a fleeting session; it is deleted after six idle hours.`
         : `Independent ${backend} agent started.`,

@@ -705,6 +705,8 @@ WorkingDirectory=$SERVER_DIR
 ExecStart=$SERVER_DIR/scripts/start-server.sh
 Restart=on-failure
 RestartSec=5
+# The kernel killing one agent command for memory must not stop the server.
+OOMPolicy=continue
 Environment=HOME=$HOME
 Environment=PATH=$SERVICE_PATH
 Environment=SOCKETAGENT_NODE=$NODE_PATH

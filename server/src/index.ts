@@ -168,6 +168,7 @@ import { TurnAbortTracker } from "./turn-abort-tracker";
 import { SessionEventDelivery } from "./session-event-delivery";
 import { routeMonitorOutputToSession } from "./monitor-output-route";
 import { SERVER_RELEASE_VERSION, serverReleaseVersionFor } from "./server-build-info";
+import { withOomPolicyContinue } from "./systemd-unit";
 import { startPrivateIntegrationAuthorization } from "./private-integration-auth";
 import {
   browserSessionManager,
@@ -14062,6 +14063,11 @@ function unquoteSystemdValue(value: string): string {
   return trimmed;
 }
 
+/**
+ * Brings the systemd user unit an older install wrote up to date, when this
+ * server owns it: starts through the self-repair wrapper, and keeps running
+ * when the kernel kills one of its child processes for memory.
+ */
 function ensureStartupPreflightService(): void {
   if (process.platform !== "linux") return;
 
@@ -14087,25 +14093,33 @@ function ensureStartupPreflightService(): void {
       if (!execMatch) continue;
 
       const execStart = unquoteSystemdValue(execMatch[1]);
-      if (execStart === wrapperPath) continue;
-      if (!execStart.includes("dist/index.js") && !execStart.includes(expectedDist)) continue;
+      const usesWrapper = execStart === wrapperPath;
+      if (!usesWrapper && !execStart.includes("dist/index.js") && !execStart.includes(expectedDist)) continue;
 
       const workingDirMatch = body.match(/^WorkingDirectory=(.*)$/m);
       const workingDir = workingDirMatch ? unquoteSystemdValue(workingDirMatch[1]) : "";
-      const ownsUnit = workingDir ? path.resolve(workingDir) === SERVER_DIR : execStart.includes(expectedDist);
+      const ownsUnit = workingDir
+        ? path.resolve(workingDir) === SERVER_DIR
+        : usesWrapper || execStart.includes(expectedDist);
       if (!ownsUnit) continue;
 
-      const updated = body.replace(/^ExecStart=.*$/m, `ExecStart=${wrapperPath}`);
+      const wrapped = usesWrapper ? body : body.replace(/^ExecStart=.*$/m, `ExecStart=${wrapperPath}`);
+      const updated = withOomPolicyContinue(wrapped);
+      if (updated === body) continue;
       fs.writeFileSync(serviceFile, updated);
       changed = true;
-      console.log(`[Startup] Updated ${path.basename(serviceFile)} to use startup self-repair wrapper`);
+      const what = [
+        ...(wrapped === body ? [] : ["startup self-repair wrapper"]),
+        ...(updated === wrapped ? [] : ["OOMPolicy=continue"]),
+      ];
+      console.log(`[Startup] Updated ${path.basename(serviceFile)}: ${what.join(", ")}`);
     }
 
     if (changed) {
       execFileSync("systemctl", ["--user", "daemon-reload"], { stdio: "pipe" });
     }
   } catch (e: unknown) {
-    console.warn(`[Startup] Could not update systemd service wrapper: ${errorMessage(e) || String(e)}`);
+    console.warn(`[Startup] Could not update the systemd service: ${errorMessage(e) || String(e)}`);
   }
 }
 

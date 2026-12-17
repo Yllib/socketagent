@@ -69,7 +69,7 @@ import { SessionEventDelivery } from "./session-event-delivery";
 import { LatestSnapshotDispatcher } from "./latest-snapshot-dispatcher";
 import { maybeSendAgentAttentionPush } from "./push-notifications";
 import { createInteractiveRequestId } from "./interactive-request-id";
-import { oldestOpenedAt, waitForInteractiveAnswer, type PendingInteractiveAnswer } from "./interactive-answer";
+import { oldestOpenedAt, waitForInteractiveAnswer, type PendingInteractiveAnswer, type QuestionNotice } from "./interactive-answer";
 import { toolApprovalMarkdown } from "./tool-approval";
 import { getCachedModelCatalog, modelCatalogIsFresh, saveCachedModelCatalog } from "./model-catalog-store";
 import { recordModelChange } from "./model-change";
@@ -457,7 +457,8 @@ export class GeminiSession {
   public onSessionIdChanged?: (previousSessionId: string, nextSessionId: string) => void;
   public onMonitorOutput?: (text: string) => void;
   public onAgentSessionRequest?: AgentSessionToolExecutor;
-  public onQuestionAsked?: (question: QuestionServerMessage) => void;
+  /** Called as a card is sent. "silent" keeps this card off the phone's notifications. */
+  public onQuestionAsked?: (question: QuestionServerMessage) => QuestionNotice;
   public onComputersRequest?: ComputersToolExecutor;
   public replacesSessionId?: string;
   public _resumeSessionId?: string;
@@ -731,7 +732,7 @@ export class GeminiSession {
     // An error from a session belongs to that session's chat, so the app
     // can show it in the right window when several chats are open.
     if (msg.type === "error" && !msg.sessionId && this.sessionId) msg = { ...msg, sessionId: this.sessionId };
-    if (msg.type === "question") this.onQuestionAsked?.(msg);
+    const silent = msg.type === "question" && this.onQuestionAsked?.(msg) === "silent";
     if (msg.type === "error") {
       try {
         recordSessionError(msg.sessionId || this.sessionId || "", msg);
@@ -740,7 +741,7 @@ export class GeminiSession {
       }
     }
     positionSessionMessage(String(("sessionId" in msg ? msg.sessionId : undefined) || this.sessionId || ""), msg);
-    maybeSendAgentAttentionPush(msg, path.basename(this.cwd) || "SocketAgent");
+    if (!silent) maybeSendAgentAttentionPush(msg, path.basename(this.cwd) || "SocketAgent");
     if ((msg.type === "text" || msg.type === "thinking") && msg.streamId) {
       const key = `${msg.type}:${msg.streamId}`;
       if (msg.snapshot === true && msg.finalSnapshot !== true) {
@@ -779,6 +780,11 @@ export class GeminiSession {
   askTranscriptAccess(request: TranscriptAccessRequest, signal?: AbortSignal): Promise<TranscriptAccessChoice> {
     if (this._abortRequested) return Promise.resolve("deny");
     return requestTranscriptAccess(this.getSessionContext(), request, signal);
+  }
+
+  /** The waiting card with this ID: what permission it asks for, and where to hear that it settled. */
+  pendingCard(questionId: string): PendingInteractiveAnswer | undefined {
+    return this.pendingQuestions.get(questionId);
   }
 
   pendingQuestion(questionId: string): QuestionServerMessage | undefined {
@@ -1854,7 +1860,7 @@ export class GeminiSession {
     const waiting = waitForInteractiveAnswer(this.pendingQuestions, questionId, message, undefined, () => {
       if (sessionId) markQuestionAnswered(sessionId, questionId, {});
       this.send({ type: "question_answered", questionId, sessionId, answers: {} });
-    });
+    }, { kind: "tool", alwaysAsks: unchecked });
     this.send(message);
     const answers = await waiting;
     return answers?.[question] === "Approve";

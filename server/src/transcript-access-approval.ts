@@ -40,7 +40,7 @@ export async function requestTranscriptAccess(
   const waiting = waitForInteractiveAnswer(ctx.pendingQuestions, questionId, message, signal, () => {
     markQuestionAnswered(ctx.sessionId, questionId, {});
     ctx.send({ type: "question_answered", questionId, sessionId: ctx.sessionId, answers: {} });
-  });
+  }, request.permission);
   ctx.send(message);
   const answer = (await waiting)?.[question];
   if (answer === allow) return "once";

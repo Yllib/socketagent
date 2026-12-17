@@ -792,6 +792,19 @@ For kind `link`, the app sets up the link (below) first and then answers
     and `source_id` reads use the same card and grants, and so does
     AgentSession tail on a session that is not the caller's helper.
     `subscribe` shows an Allow or Deny card for each new subscription.
+  - A helper's permission card (a tool approval, or one of the transcript
+    cards above) goes to whoever holds that permission. The server walks up
+    the agents supervising the helper. The first that holds it is told and
+    answers with AgentSession `answer`, and the phone is not notified. It
+    holds a tool approval when its mode runs every call without asking
+    (super yolo, or bypass on Codex and Gemini), a transcript read or search
+    when it would get one without a card, and a subscription when it follows
+    that session itself. When none holds it, the user gets the card in the
+    top session and their answer there releases the helper; `answer` from an
+    agent is refused. An agent's Always allow counts as Allow once. The
+    user's Always allow on such a card is stored for the helper that asked.
+    A helper whose supervisor is on a linked computer keeps its own card.
+    Plain questions still go to the agent that started the helper.
   - `request_access {computer, access, reason}`: posts a `computer_access_request`
     card of kind `link` in the chat. When the user allows it, the app
     creates the link.

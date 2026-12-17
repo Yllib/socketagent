@@ -110,7 +110,7 @@ import { GeminiSession } from "./gemini-session";
 import { maybeSendAgentAttentionPush } from "./push-notifications";
 import { LatestSnapshotDispatcher } from "./latest-snapshot-dispatcher";
 import { createInteractiveRequestId } from "./interactive-request-id";
-import { oldestOpenedAt, waitForInteractiveAnswer } from "./interactive-answer";
+import { oldestOpenedAt, waitForInteractiveAnswer, type PendingInteractiveAnswer, type QuestionNotice } from "./interactive-answer";
 import { buildCodexRateLimitEvents } from "./rate-limit-events";
 import { recordRateLimitEvent } from "./rate-limit-cache";
 import { codexCaptureHookArgs } from "./codex-capture-hook-config";
@@ -454,14 +454,7 @@ export function codexAgentMessagePhase(value: unknown): MessagePhase | undefined
   return value === "commentary" || value === "partial_answer" || value === "final_answer" ? value : undefined;
 }
 
-interface PendingQuestion {
-  cancel?: () => void;
-  questionId: string;
-  resolve: (answers: Record<string, string>) => void;
-  questionData?: ServerMessage;
-  /** Date.now() when the card opened. Plugins can add cards without it. */
-  openedAt?: number;
-}
+type PendingQuestion = PendingInteractiveAnswer;
 
 interface ConnectedAppConfirmation {
   appKey: string;
@@ -941,7 +934,8 @@ export class CodexSession {
   public onMonitorOutput?: (text: string) => void;
   public onAgentSessionRequest?: AgentSessionToolExecutor;
   /** Called for each question card this session sends, permission prompts included. */
-  public onQuestionAsked?: (question: QuestionServerMessage) => void;
+  /** Called as a card is sent. "silent" keeps this card off the phone's notifications. */
+  public onQuestionAsked?: (question: QuestionServerMessage) => QuestionNotice;
   public onComputersRequest?: ComputersToolExecutor;
   public replacesSessionId?: string;
   // Mirrors the cast-accessed private on ClaudeSession; used by index.ts to
@@ -1768,6 +1762,11 @@ export class CodexSession {
   askTranscriptAccess(request: TranscriptAccessRequest, signal?: AbortSignal): Promise<TranscriptAccessChoice> {
     if (this._abortRequested) return Promise.resolve("deny");
     return requestTranscriptAccess(this.getSessionContext(), request, signal);
+  }
+
+  /** The waiting card with this ID: what permission it asks for, and where to hear that it settled. */
+  pendingCard(questionId: string): PendingInteractiveAnswer | undefined {
+    return this.pendingQuestions.get(questionId);
   }
 
   /** The question with this ID while it still waits for an answer. */
@@ -2914,7 +2913,7 @@ export class CodexSession {
     // An error from a session belongs to that session's chat, so the app
     // can show it in the right window when several chats are open.
     if (msg.type === "error" && !msg.sessionId && this.sessionId) msg = { ...msg, sessionId: this.sessionId };
-    if (msg.type === "question") this.onQuestionAsked?.(msg);
+    const silent = msg.type === "question" && this.onQuestionAsked?.(msg) === "silent";
     if (msg.type === "error") {
       try {
         recordSessionError(msg.sessionId || this.sessionId || "", msg);
@@ -2923,7 +2922,7 @@ export class CodexSession {
       }
     }
     positionSessionMessage(String(("sessionId" in msg ? msg.sessionId : undefined) || this.sessionId || ""), msg);
-    maybeSendAgentAttentionPush(msg, path.basename(this.cwd) || "SocketAgent");
+    if (!silent) maybeSendAgentAttentionPush(msg, path.basename(this.cwd) || "SocketAgent");
     const streamKey = this.coalescedStreamKey(msg);
     if (streamKey && (msg.type === "text" || msg.type === "thinking") && msg.snapshot === true && msg.finalSnapshot !== true) {
       this.streamSnapshots.push(streamKey, msg);
@@ -4732,7 +4731,7 @@ export class CodexSession {
       this.clearAppServerQuestionMapping(questionId);
       if (sessionId) markQuestionAnswered(sessionId, questionId, {});
       this.send({ type: "question_answered", questionId, sessionId, answers: {} });
-    });
+    }, { kind: "tool" });
     this.send(message);
     const answers = await waiting;
     this.clearAppServerQuestionMapping(questionId);

@@ -49,7 +49,7 @@ import { CODEX_NATIVE_SLASH_COMMANDS, CodexSession, type CodexTurnLineage, archi
 import { GeminiSession } from "./gemini-session";
 import { startBashCapturePruning } from "./bash-capture";
 import { readFullOutput, startFullOutputTrimming } from "./full-output-store";
-import { listSessions as listStoredSessions, listSessionsWithNativeBackends, getSession, saveSession, getHistory, getHistoryCount, getLastHistorySessionSeq, getHistorySince, getRunBoundary, getHistoryPage, getHistoryPageToLastPrompt, getResumeHistoryPage, getCompletionTranscriptTarget, getHistoryEntryByToolUseId, appVisibleHistory, hasPersistedUserContentPrefix, hasPersistedPrompt, rememberListHistory, rememberSearchAllHistory, markComputerAccessResolved, updateMemoryCards, getMemoryCardEntry, deleteSession, deleteSessionArtifacts, makeSessionPermanent, clearSessionContext, cleanupPendingToolCalls, cleanupAllPendingToolCallsInBatches, compactHistoryStorage, getTodos, dismissTodos, getActiveTaskStates, getBrowserSessionHistory, backfillClaudeTasksFromHistory, settleStaleRuntimeTaskStates, getUnrecordedClaudeMessages, hasClaudeTranscript, appendHistory, appendHistoryBulk, appendNativeHistorySuffix, updateSessionActivity, updateSessionAgentSettings, getSdkEvents, getSdkEventCount, markQuestionAnswered, getPersistedSecureInputRequest, markSecureInputRequestResolved, getLastHistoryTimestamp, listSdkSessions, listCodexSessions, listCodexNativeSdkSessions, readCodexRolloutHistory, readCodexRolloutAgentSettings, readCodexAppServerThreadHistory, getRecentCwds, addRecentCwd, removeRecentCwd, truncateHistoryAtMessage, getLastPromptSuggestion, getLastPermissionMode, onSessionInfoChanged, listArchivesWithNativeCodex, getArchiveHistory, restoreArchive, restoreCodexNativeArchive, deleteArchive, isCodexThreadArchived, isCodexNativeArchiveTs, getCodexNativeThreadSessionInfo, getClaudeNativeSessionInfo, markSessionArchived, archivedSessionIds, renameCodexNativeThread, renameClaudeNativeSession, invalidateCodexNativeListCache, findCodexRolloutFile, getJsonlPath, removeHtmlPlanHistoryEntries, updateHtmlPlanHistoryEntry, repairStoredTranscriptIdentitiesOnce } from "./session-store";
+import { listSessions as listStoredSessions, listSessionsWithNativeBackends, getSession, saveSession, getHistory, getHistoryCount, getLastHistorySessionSeq, getHistorySince, getRunBoundary, getHistoryPage, getHistoryPageToLastPrompt, getResumeHistoryPage, getCompletionTranscriptTarget, getHistoryEntryByToolUseId, appVisibleHistory, hasPersistedUserContentPrefix, hasPersistedPrompt, rememberListHistory, rememberSearchAllHistory, markComputerAccessResolved, updateMemoryCards, getMemoryCardEntry, deleteSession, deleteSessionArtifacts, makeSessionPermanent, clearSessionContext, cleanupPendingToolCalls, cleanupAllPendingToolCallsInBatches, compactHistoryStorage, getTodos, dismissTodos, getActiveTaskStates, getBrowserSessionHistory, backfillClaudeTasksFromHistory, settleStaleRuntimeTaskStates, getUnrecordedClaudeMessages, hasClaudeTranscript, appendHistory, appendHistoryBulk, appendNativeHistorySuffix, updateSessionActivity, updateSessionAgentSettings, getSdkEvents, getSdkEventCount, markQuestionAnswered, positionSessionMessage, getPersistedSecureInputRequest, markSecureInputRequestResolved, getLastHistoryTimestamp, listSdkSessions, listCodexSessions, listCodexNativeSdkSessions, readCodexRolloutHistory, readCodexRolloutAgentSettings, readCodexAppServerThreadHistory, getRecentCwds, addRecentCwd, removeRecentCwd, truncateHistoryAtMessage, getLastPromptSuggestion, getLastPermissionMode, onSessionInfoChanged, listArchivesWithNativeCodex, getArchiveHistory, restoreArchive, restoreCodexNativeArchive, deleteArchive, isCodexThreadArchived, isCodexNativeArchiveTs, getCodexNativeThreadSessionInfo, getClaudeNativeSessionInfo, markSessionArchived, archivedSessionIds, renameCodexNativeThread, renameClaudeNativeSession, invalidateCodexNativeListCache, findCodexRolloutFile, getJsonlPath, removeHtmlPlanHistoryEntries, updateHtmlPlanHistoryEntry, repairStoredTranscriptIdentitiesOnce } from "./session-store";
 import { mergeSessionListBase, createNativeRefreshCoordinator, sessionListSummary } from "./session-list-snapshot";
 import { expiredFleetingSessions, fleetingExpiresAt, fleetingChildExpiredMessage, requireStartLifetime } from "./fleeting-sessions";
 import { watchNativeSessionFolders } from "./native-session-watcher";
@@ -128,7 +128,7 @@ import type { AiConnectorGrant, AiConnectorSettings } from "./ai-connector-store
 import type { AiConnectorStatusServerMessage, ProjectBoardMemberServerMessage, TranscriptHeader } from "./protocol";
 import { isAuthFailureMessage } from "./backend-auth";
 import { clearBackendHealthOverride, getBackendHealth, getGeminiAvailability, getAdvertisedServerSettings, onBackendHealthChange, getClaudeAutoCompactWindow, getDefaultCwd, getServerSystemPrompt, invalidateBackendHealthCache, isServerSystemPromptInitialized, markBackendAuthRequired, normalizeClaudeAutoCompactWindow, setClaudeAutoCompactWindow, setDefaultCwd, setServerSystemPrompt, getSentFileRetentionDays, setSentFileRetentionDays, setInstallRepairWarning, setPairingProblem, setWindowsServiceWarning } from "./server-settings";
-import { clearPushRegistrations, dropDeviceRegistrations, getPushDeliveryCapabilities, isPushTokenRegistered, registerPushToken, relayPushTokens, sendPushNotification, setPushTransport, shouldSendForwardedPush, unregisterPushToken } from "./push-notifications";
+import { clearPushRegistrations, dropDeviceRegistrations, getPushDeliveryCapabilities, isPushTokenRegistered, maybeSendAgentAttentionPush, registerPushToken, relayPushTokens, sendPushNotification, setPushTransport, shouldSendForwardedPush, unregisterPushToken } from "./push-notifications";
 import { pushSealingSecrets } from "./push-sealing";
 import { SessionPushRunTracker, sessionPushEventId } from "./session-push-state";
 import { assertFileManagerPathAllowed, getFileManagerRoots, listFileManagerDirectory, readDirectoryEntries, resolveFileManagerPath, statFileManagerPath, writeFileManagerText } from "./file-manager";
@@ -213,6 +213,11 @@ import {
   allowSubscription, allowTranscriptRead, allowTranscriptSearch, isTranscriptAccessQuestion, sessionLabel,
   transcriptAccessGrants, TRANSCRIPT_ACCESS_DENIED, type TranscriptAccessCaller, type TranscriptAccessHost,
 } from "./transcript-access";
+import {
+  BUBBLED_PERMISSION_PREFIX, HelperPermissionCards, isBubbledPermissionQuestion, supervisorHoldsPermission, USER_DECIDES,
+} from "./helper-permissions";
+import { createInteractiveRequestId } from "./interactive-request-id";
+import type { QuestionNotice } from "./interactive-answer";
 import { resolveDelegationSupervisorSessionId } from "./delegation-lineage";
 import { routeRunningDelegatedAgentMessage } from "./delegated-agent-message-route";
 import {
@@ -2800,29 +2805,86 @@ async function runDelegatedSupervisorReport(
     `delegated-report:${record.delegationId}:${run.runId}`, "delegated agent completion");
 }
 
-const reportedDelegatedQuestions = new Set<string>();
+const reportedDelegatedQuestions = new Map<string, QuestionNotice>();
 const DELEGATED_QUESTION_RETRY_MS = 15_000;
 
+/** A session's backend and permission mode, live when it is running and stored otherwise. */
+function sessionPermissionMode(sessionId: string): { backend: Backend; mode: string | null | undefined } | undefined {
+  const info = getSession(sessionId);
+  const live = activeSessions.get(sessionId);
+  if (!info && !live) return undefined;
+  return {
+    backend: live ? sessionBackend(live) : info?.backend || "claude",
+    mode: live?.permissionMode || info?.permissionMode || getLastPermissionMode(sessionId),
+  };
+}
+
 /**
- * Continues the supervising agent when its delegated child stops on a question
- * or permission prompt, so the supervisor can answer with action=answer.
- * Retries while the question is still open and the supervisor can't take it.
+ * Who decides a helper's permission cards: a supervising agent that holds
+ * the permission itself, or the user on a card in the top session.
  */
-function reportDelegatedQuestion(child: Session, question: QuestionServerMessage): void {
-  if (question.asyncQuestion || reportedDelegatedQuestions.has(question.questionId)) return;
-  // Access to other sessions' transcripts is the user's to give. The card
-  // stays in the child's chat and the supervisor is not asked.
-  if (isTranscriptAccessQuestion(question.questionId)) return;
+const helperPermissionCards = new HelperPermissionCards({
+  helperRecord: (sessionId) => delegationsForChild(sessionId).find(isHelperDelegation),
+  sessionExists: (sessionId) => !!getSession(sessionId),
+  holds: (supervisor, permission) => supervisorHoldsPermission({
+    grants: transcriptAccessGrants(),
+    delegationsForChild,
+    subscribed: (subscriber, target) => getDelegatedAgent(target, subscriber)?.reportsAllTurns === true,
+    permissionMode: sessionPermissionMode,
+  }, supervisor, permission),
+  tellSupervisor: (sessionId, text, questionId) =>
+    runSessionReport(sessionId, text, `delegated-question:${questionId}`, "delegated agent question"),
+  showCard: (card) => {
+    appendHistory(card.sessionId, {
+      role: "question", content: "", questionId: card.questionId, questions: card.questions, timestamp: new Date().toISOString(),
+    });
+    dispatchDurableSessionMessage({ ...positionSessionMessage(card.sessionId, { ...card }) });
+    maybeSendAgentAttentionPush(card, sessionCardTitle(card.sessionId));
+  },
+  closeCard: (card, answers) => {
+    markQuestionAnswered(card.sessionId, card.questionId, answers);
+    dispatchDurableSessionMessage({ type: "question_answered", questionId: card.questionId, sessionId: card.sessionId, answers });
+  },
+  notify: (question) => maybeSendAgentAttentionPush(question, sessionCardTitle(question.sessionId)),
+  newQuestionId: () => createInteractiveRequestId(BUBBLED_PERMISSION_PREFIX),
+  retryMs: DELEGATED_QUESTION_RETRY_MS,
+});
+
+/** The notification title for a card in a session that may not be running. */
+function sessionCardTitle(sessionId: string): string {
+  const info = getSession(sessionId);
+  const title = info?.title?.trim();
+  if (title && title !== "Untitled") return title;
+  return (info?.cwd && path.basename(info.cwd)) || "SocketAgent";
+}
+
+/**
+ * Called as a session sends a card. A helper's plain question continues the
+ * agent that started it, which answers with action=answer, and retries while
+ * the question is still open and that agent can't take it. A helper's
+ * permission card goes to whoever holds that permission: see
+ * HelperPermissionCards. Returns whether the phone hears about this card.
+ */
+function reportDelegatedQuestion(child: Session, question: QuestionServerMessage): QuestionNotice {
+  if (question.asyncQuestion) return "notify";
+  const reported = reportedDelegatedQuestions.get(question.questionId);
+  if (reported) return reported;
   const childSessionId = question.sessionId || sessionInstanceId(child) || "";
   // Only a helper's questions go to its supervisor. A chat the agent started
   // for the user, or one it subscribed to, asks the user.
   const record = delegationsForChild(childSessionId).find(isHelperDelegation);
-  if (!record) return;
+  if (!record) return "notify";
   if (record.remoteSupervisor) {
     console.log(`[DelegatedAgent] Question ${question.questionId} stays with the child; its supervisor is on ${record.remoteSupervisor.name}`);
-    return;
+    return "notify";
   }
-  reportedDelegatedQuestions.add(question.questionId);
+  if (child.pendingCard(question.questionId)?.permission) {
+    const notice = helperPermissionCards.opened(child, childSessionId, record, question);
+    reportedDelegatedQuestions.set(question.questionId, notice);
+    console.log(`[DelegatedAgent] Permission card ${question.questionId} of ${childSessionId}: ${notice === "silent" ? "routed above the helper" : "stays with the helper"}`);
+    return notice;
+  }
+  reportedDelegatedQuestions.set(question.questionId, "notify");
   const text = delegatedQuestionPrompt(record, question);
   const attempt = (): void => {
     // The child may have been answered in the app before this runs.
@@ -2836,6 +2898,7 @@ function reportDelegatedQuestion(child: Session, question: QuestionServerMessage
   };
   // AskUserQuestion sends its card before it registers the wait, so look a tick later.
   setImmediate(attempt);
+  return "notify";
 }
 
 /** Shared continuation route for delegated work, linked schedules and secure input outcomes. */
@@ -3488,6 +3551,14 @@ async function manageDelegatedAgents(
     };
   }
 
+  // A helper's permission card may be decided by an agent further up than
+  // the one that started it, so it is found by question, not by record.
+  const routedQuestionId = action === "answer" ? args.question_id?.trim() : undefined;
+  if (routedQuestionId && !scope.remoteSupervisor
+      && helperPermissionCards.answerAsSupervisor(supervisorSessionId, routedQuestionId, args.answers ?? [])) {
+    return { action, message: "Answered. The child continues." };
+  }
+
   const id = args.session_id?.trim() || args.delegation_id?.trim();
   if (!id) throw new Error(`action=${action} requires session_id or delegation_id`);
   const record = getDelegatedAgent(id, supervisorSessionId);
@@ -3537,9 +3608,11 @@ async function manageDelegatedAgents(
     const child = record.childSessionId ? activeSessions.get(record.childSessionId) : undefined;
     const pending = child?.pendingQuestion(questionId);
     if (!child || !pending) throw new Error(`Question ${questionId} is no longer waiting. It may already be answered.`);
-    if (isTranscriptAccessQuestion(questionId)) {
-      throw new Error("Only the user answers a Transcript access card. It is waiting in that session's chat.");
-    }
+    // A permission card that was not routed to a supervising agent is the
+    // user's. A linked computer still answers its child's tool approvals,
+    // under that link's access settings.
+    const permission = child.pendingCard(questionId)?.permission;
+    if (permission && !(permission.kind === "tool" && scope.remoteSupervisor)) throw new Error(USER_DECIDES);
     const answers = answersForQuestion(pending, args.answers ?? []);
     child.resolveQuestion(questionId, answers);
     child.send({ type: "question_answered", questionId, sessionId: pending.sessionId, answers });
@@ -6947,6 +7020,16 @@ function createConnectionHandler(
               pendingQuestions: new Map<string, Parameters<SessionContext["pendingQuestions"]["set"]>[1]>(),
               questionCounter: { next: () => "" },
             };
+        // A helper's permission card shown in a supervising session. The
+        // answer releases the helper. One left over from before a restart
+        // has nothing waiting on it and only closes.
+        if (isBubbledPermissionQuestion(qId)) {
+          if (!helperPermissionCards.answerAsUser(qId, msg.answers)) {
+            if (answerSid) markQuestionAnswered(answerSid, qId, {});
+            sendJson({ type: "question_answered", questionId: qId, sessionId: answerSid, answers: {} });
+          }
+          break;
+        }
         for (const plugin of plugins) {
           if (plugin.answerMiddleware) {
             const result = await plugin.answerMiddleware(qId, msg.answers, sessionCtx);

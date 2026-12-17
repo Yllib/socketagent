@@ -12,7 +12,7 @@ import { claudeMessageUuid } from "./claude-message-uuid";
 import { claudeTotalUsage } from "./claude-usage";
 import { readClaudeSupportedModels } from "./claude-model-discovery";
 import { handleClaudeResumeDialog } from "./claude-resume-dialog";
-import { oldestOpenedAt, waitForInteractiveAnswer } from "./interactive-answer";
+import { oldestOpenedAt, waitForInteractiveAnswer, type PendingInteractiveAnswer, type PermissionRequest, type QuestionNotice } from "./interactive-answer";
 import { prepareCodexMcpElicitation, resolveCodexMcpElicitation } from "./codex-elicitation";
 import { bashCapturePath, removeBashCapture, unwrapBashCapture, wrapBashForCapture } from "./bash-capture";
 import { toolApprovalMarkdown } from "./tool-approval";
@@ -731,14 +731,8 @@ export function refreshClaudeExecutableInfo(): ClaudeExecutableInfo {
   return getClaudeExecutableInfo();
 }
 
-interface PendingQuestion {
-  cancel?: () => void;
-  questionId: string;
-  resolve: (answers: Record<string, string>) => void;
-  questionData?: ServerMessage; // stored so we can re-send on reconnect
-  /** Date.now() when the card opened. Plugins can add cards without it. */
-  openedAt?: number;
-}
+/** questionData is kept so the card can be sent again on reconnect. */
+type PendingQuestion = PendingInteractiveAnswer;
 
 interface MonitorState {
   monitoring: boolean;
@@ -1010,7 +1004,8 @@ export class ClaudeSession {
   public onHarnessRunStateChanged?: (running: boolean) => void;
   public onAgentSessionRequest?: AgentSessionToolExecutor;
   /** Called for each question card this session sends, permission prompts included. */
-  public onQuestionAsked?: (question: QuestionServerMessage) => void;
+  /** Called as a card is sent. "silent" keeps this card off the phone's notifications. */
+  public onQuestionAsked?: (question: QuestionServerMessage) => QuestionNotice;
   public onComputersRequest?: ComputersToolExecutor;
   // When set, this fresh session replaces an old cleared session — remap the ID in the store
   public replacesSessionId?: string;
@@ -2641,12 +2636,12 @@ export class ClaudeSession {
     return textParts;
   }
 
-  private _waitForQuestion(questionId: string, message: ServerMessage, signal?: AbortSignal) {
+  private _waitForQuestion(questionId: string, message: ServerMessage, signal?: AbortSignal, permission?: PermissionRequest) {
     return waitForInteractiveAnswer(this.pendingQuestions, questionId, message, signal, () => {
       const sessionId = String(("sessionId" in message ? message.sessionId : undefined) || this.sessionId || "");
       if (sessionId) markQuestionAnswered(sessionId, questionId, {});
       this.send({ type: "question_answered", questionId, sessionId, answers: {} });
-    });
+    }, permission);
   }
 
   /**
@@ -2658,10 +2653,11 @@ export class ClaudeSession {
     questionId: string,
     message: ServerMessage,
     signal?: AbortSignal,
+    permission?: PermissionRequest,
   ): Promise<{ answers: Record<string, string> } | { reply: string } | null> {
     this._replyableQuestionIds.add(questionId);
     try {
-      const answers = await this._waitForQuestion(questionId, message, signal);
+      const answers = await this._waitForQuestion(questionId, message, signal, permission);
       const reply = this._questionReplies.get(questionId);
       if (reply !== undefined) return { reply };
       return answers ? { answers } : null;
@@ -2727,7 +2723,7 @@ export class ClaudeSession {
     if (this.sessionId) appendHistory(this.sessionId, {
       role: "question", content: "", questionId, questions: message.questions, timestamp: new Date().toISOString(),
     });
-    const waiting = this._waitForReplyableQuestion(questionId, message, signal);
+    const waiting = this._waitForReplyableQuestion(questionId, message, signal, { kind: "tool" });
     this.send(message);
     const result = await waiting;
     if (!result) return { behavior: "deny" as const, message: "Request cancelled" };
@@ -3033,7 +3029,7 @@ export class ClaudeSession {
     // An error from a session belongs to that session's chat, so the app
     // can show it in the right window when several chats are open.
     if (msg.type === "error" && !msg.sessionId && this.sessionId) msg = { ...msg, sessionId: this.sessionId };
-    if (msg.type === "question") this.onQuestionAsked?.(msg);
+    const silent = msg.type === "question" && this.onQuestionAsked?.(msg) === "silent";
     if (msg.type === "error") {
       try {
         recordSessionError(msg.sessionId || this.sessionId || "", msg);
@@ -3042,7 +3038,7 @@ export class ClaudeSession {
       }
     }
     positionSessionMessage(String(("sessionId" in msg ? msg.sessionId : undefined) || this.sessionId || ""), msg);
-    maybeSendAgentAttentionPush(msg, path.basename(this.cwd) || "SocketAgent");
+    if (!silent) maybeSendAgentAttentionPush(msg, path.basename(this.cwd) || "SocketAgent");
     const streamKey = this.coalescedStreamKey(msg);
     if (streamKey && (msg.type === "text" || msg.type === "thinking") && msg.snapshot === true && msg.finalSnapshot !== true) {
       this.streamSnapshots.push(streamKey, msg);
@@ -3118,6 +3114,11 @@ export class ClaudeSession {
   askTranscriptAccess(request: TranscriptAccessRequest, signal?: AbortSignal): Promise<TranscriptAccessChoice> {
     if (this._stopRequested) return Promise.resolve("deny");
     return requestTranscriptAccess(this.getSessionContext(), request, signal ?? this.abortController?.signal);
+  }
+
+  /** The waiting card with this ID: what permission it asks for, and where to hear that it settled. */
+  pendingCard(questionId: string): PendingInteractiveAnswer | undefined {
+    return this.pendingQuestions.get(questionId);
   }
 
   /** The question with this ID while it still waits for an answer. */

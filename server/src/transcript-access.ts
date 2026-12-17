@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { z } from "zod";
 import type { DelegatedAgentRecord } from "./delegated-agent-types";
+import type { PermissionRequest } from "./interactive-answer";
 import { isHelperDelegation } from "./session-subscriptions";
 import { socketAgentDataPath } from "./socket-agent-paths";
 import { readStateFile, reportStateFileIssue, setAsideDamagedFile, writeStateFile } from "./state-file";
@@ -45,6 +46,8 @@ export interface TranscriptAccessRequest {
    * only Allow and Deny.
    */
   always?: string;
+  /** What is being asked, for a supervising agent's own permissions. */
+  permission: PermissionRequest;
 }
 
 const grantsFileSchema = z.object({
@@ -195,6 +198,7 @@ export async function allowTranscriptRead(
       : "The agent would like to read the transcript of another session on this computer.",
     detail: `Session: ${target.label}`,
     always: "Always allow lets this chat read that session's transcript without asking again.",
+    permission: { kind: "transcript_read", sessionId: target.sessionId, archived: target.archived === true },
   });
   if (choice === "always") host.grants.allowRead(caller.sessionId, target.sessionId);
   return choice === "once" || choice === "always";
@@ -212,6 +216,7 @@ export async function allowTranscriptSearch(
     summary: "The agent would like to search the transcripts of all sessions on this computer, including cleared-context archives.",
     detail,
     always: "Always allow lets this chat search all transcripts without asking again. Reading a session's transcript still asks.",
+    permission: { kind: "transcript_search" },
   });
   if (choice === "always") host.grants.allowSearch(caller.sessionId);
   return choice === "once" || choice === "always";
@@ -231,6 +236,7 @@ export async function allowSubscription(
   const choice = await host.ask({
     summary: "The agent would like to follow another session on this computer. A preview of every turn that session finishes would be sent to this chat until the agent unsubscribes.",
     detail: `Session: ${target.label}`,
+    permission: { kind: "subscribe", sessionId: target.sessionId },
   });
   return choice === "once";
 }

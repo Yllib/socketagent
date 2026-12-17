@@ -100,6 +100,9 @@ test('Codex automatic approval mode cannot bypass transcript approval, and abort
   session.sessionId='approval-session'; session._permissionMode='superYolo';
   const result=handleRememberTool(session.createAppToolContext(),{action:'search_all',query:'globalneedle'});
   assert.equal(session.pendingQuestions.size,1);
+  // The card says what it asks for, so a supervising agent's own grants can be checked.
+  const [card]=session.pendingQuestions.values();
+  assert.deepEqual(session.pendingCard(card.questionId)?.permission,{kind:'transcript_search'});
   session.cancelPendingAppServerQuestions();
   assert.equal((await result).isError,true);
   assert.ok(packets.some(p=>p.type==='question_answered'));

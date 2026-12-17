@@ -1258,6 +1258,25 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "detach_session"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "commandId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionId",
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "rename_session"
             },
             "sessionId": {

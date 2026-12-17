@@ -69,6 +69,20 @@ export function getDelegatedAgent(
   return record ? clone(record) : undefined;
 }
 
+/** Every record that names [childSessionId]: the one that started it and any that subscribed. */
+export function delegationsForChild(childSessionId: string): DelegatedAgentRecord[] {
+  return readRecords().filter((record) => record.childSessionId === childSessionId).map(clone);
+}
+
+/** Forgets a record. Its supervisor hears nothing more from the session. */
+export function removeDelegatedAgent(delegationId: string): boolean {
+  const records = readRecords();
+  const kept = records.filter((record) => record.delegationId !== delegationId);
+  if (kept.length === records.length) return false;
+  writeRecords(kept);
+  return true;
+}
+
 export function saveDelegatedAgent(record: DelegatedAgentRecord): DelegatedAgentRecord {
   const records = [...readRecords()];
   const next = clone({ ...record, updatedAt: new Date().toISOString() });

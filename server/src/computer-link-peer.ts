@@ -105,6 +105,7 @@ const agentArgs = z.object({
   permissionMode: z.string().optional(),
   // Optional on the wire: a source that predates it starts a permanent child.
   lifetime: z.enum(["fleeting", "permanent"]).optional(),
+  standalone: z.boolean().optional(),
   after_session_seq: z.number().int().nonnegative().optional(),
   limit: z.number().int().min(1).max(50).optional(),
 });

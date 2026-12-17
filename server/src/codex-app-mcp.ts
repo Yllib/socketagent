@@ -408,6 +408,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         effort: z.enum(["minimal", "low", "medium", "high", "max", "xhigh", "ultra"]).optional().describe("Optional reasoning effort for start"),
         permissionMode: z.enum(["plan", "default", "auto", "acceptEdits", "bypassPermissions", "superYolo"]).optional().describe("Optional child permission mode"),
         lifetime: z.enum(["fleeting", "permanent"]).optional().describe(`Required for start. Use ${LIFETIME_GUIDANCE}`),
+        standalone: z.boolean().optional().describe("For start, true when the user asked you to create a session for them to use, not a helper for your own work. It is a normal permanent chat at the top level of their list, its questions go to them, and lifetime is not needed. You still hear back when a prompt you sent it finishes."),
         computer: z.string().optional().describe("Run this action on a linked computer, by name or public key. See the Computers tool."),
         question_id: z.string().optional().describe("For answer, the question_id from the child's question report"),
         answers: z.array(z.string()).optional().describe("For answer, one answer per question in order: an option label such as Approve, or your own text"),

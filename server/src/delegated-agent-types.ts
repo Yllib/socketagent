@@ -38,7 +38,23 @@ export interface AgentSessionToolArgs {
   question_id?: string;
   /** For answer: one answer per question, in order. */
   answers?: string[];
+  /**
+   * For start: the new session is a normal chat of the user's, not a helper.
+   * See DelegatedAgentRecord.relation.
+   */
+  standalone?: boolean;
 }
+
+/**
+ * How a supervisor relates to the session its record names.
+ * - "helper": it started the session to do part of its own work. The session
+ *   is listed under it, and the session's questions go to it.
+ * - "session": it started a normal chat of the user's. The session is listed
+ *   at the top level and its questions go to the user.
+ * - "watch": it only subscribed to a session that already existed. It cannot
+ *   drive that session through AgentSession.
+ */
+export type DelegationRelation = "helper" | "session" | "watch";
 
 export interface DelegatedAgentTailEntry {
   session_seq: number;
@@ -96,6 +112,8 @@ export interface DelegatedAgentRun {
   reportStatus?: DelegatedAgentReportStatus;
   reportAttempts?: number;
   reportDeliveredAt?: string;
+  /** A turn the supervisor did not prompt, reported because it subscribed. */
+  watched?: boolean;
 }
 
 export interface DelegatedAgentRecord {
@@ -115,6 +133,14 @@ export interface DelegatedAgentRecord {
   updatedAt: string;
   permissionMode?: string;
   agentSettings?: AgentSessionSettings;
+  /** Absent means "helper". */
+  relation?: DelegationRelation;
+  /**
+   * The supervisor subscribed: every turn the session finishes reports to
+   * it. Without this only the turns the supervisor prompted report, and the
+   * ones a child starts by itself when its background work finishes.
+   */
+  reportsAllTurns?: boolean;
   /** Absent means permanent. */
   lifetime?: SessionLifetime;
   /** Set when the fleeting child sat idle past its limit and was deleted. */

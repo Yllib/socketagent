@@ -4,15 +4,15 @@ import { errorMessage } from "./value-guards";
 import type { McpTextResult } from "./app-tool-handlers";
 
 export const COMPUTERS_TOOL_DESCRIPTION =
-  "Act on SocketAgent sessions and on the user's other computers that are linked to this one. list shows linked computers with online state and what each allows, plus known computers that are not linked yet. run executes a shell command on a computer and returns its output. sessions, transcript and search read a computer's SocketAgent sessions. message sends text to an existing session, running or idle: a running one gets it at its next safe point, an idle one resumes with it, and the text names this chat as the sender so the agent does not take it for the user. Leave computer out of sessions, transcript, search and message to act on this computer's sessions. When you act on a known computer that is not linked, or whose link lacks the access the action needs, the user sees a card in this chat showing that action and the call waits for the answer. The user may allow that action alone, link until the end of the day, or link until removed. request_access asks for a link without a specific action. The target computer enforces access and may ask the user to approve each action; that card also appears here and the call waits for it. To run a full agent on another computer, use AgentSession with the computer argument.";
+  "Act on SocketAgent sessions and on the user's other computers that are linked to this one. list shows linked computers with online state and what each allows, plus known computers that are not linked yet. run executes a shell command on a computer and returns its output. sessions, transcript and search read a computer's SocketAgent sessions. message sends text to an existing session, running or idle: a running one gets it at its next safe point, an idle one resumes with it, and the text names this chat as the sender so the agent does not take it for the user. Leave computer out of sessions, transcript, search and message to act on this computer's sessions. subscribe makes every turn a session on this computer finishes report to this chat, including turns the user starts there, until unsubscribe. Each report starts a turn here, so subscribe only when the user asks you to follow a session or your work depends on what it does next. When you act on a known computer that is not linked, or whose link lacks the access the action needs, the user sees a card in this chat showing that action and the call waits for the answer. The user may allow that action alone, link until the end of the day, or link until removed. request_access asks for a link without a specific action. The target computer enforces access and may ask the user to approve each action; that card also appears here and the call waits for it. To run a full agent on another computer, use AgentSession with the computer argument.";
 
 export const COMPUTERS_TOOL_INPUT = {
-  action: z.enum(["list", "run", "sessions", "transcript", "search", "message", "request_access"]).describe("list linked computers; run a command; list sessions; read a transcript; search transcripts; message an existing session; or ask the user to link a computer"),
+  action: z.enum(["list", "run", "sessions", "transcript", "search", "message", "subscribe", "unsubscribe", "request_access"]).describe("list linked computers; run a command; list sessions; read a transcript; search transcripts; message an existing session; subscribe to or unsubscribe from a session's finished turns; or ask the user to link a computer"),
   computer: z.string().optional().describe("Linked computer name (case-insensitive) or its public key. Required for run and request_access. Leave it out of sessions, transcript, search and message for this computer."),
   command: z.string().optional().describe("For run: the shell command. The computer's login shell runs it."),
   cwd: z.string().optional().describe("For run: working directory on that computer. Defaults to its home directory."),
   timeout_seconds: z.number().int().min(1).max(600).optional().describe("For run: seconds before the whole process tree is killed. Default 120."),
-  session_id: z.string().optional().describe("For transcript and message: a session ID from sessions"),
+  session_id: z.string().optional().describe("For transcript, message, subscribe and unsubscribe: a session ID from sessions"),
   prompt: z.string().max(100_000).optional().describe("For message: the text to send that session's agent"),
   after_seq: z.number().int().nonnegative().optional().describe("For transcript: return entries after this sequence"),
   limit: z.number().int().min(1).max(50).optional().describe("For sessions, transcript and search: maximum entries"),
@@ -22,7 +22,7 @@ export const COMPUTERS_TOOL_INPUT = {
 };
 
 export interface ComputersToolArgs {
-  action: "list" | "run" | "sessions" | "transcript" | "search" | "message" | "request_access";
+  action: "list" | "run" | "sessions" | "transcript" | "search" | "message" | "subscribe" | "unsubscribe" | "request_access";
   computer?: string;
   command?: string;
   cwd?: string;

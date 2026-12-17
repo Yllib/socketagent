@@ -72,6 +72,12 @@
         "agentSettings": {
           "$ref": "#/definitions/AgentSessionSettings"
         },
+        "relation": {
+          "$ref": "#/definitions/DelegationRelation"
+        },
+        "reportsAllTurns": {
+          "type": "boolean"
+        },
         "lifetime": {
           "$ref": "#/definitions/SessionLifetime"
         },
@@ -246,6 +252,14 @@
         }
       ]
     },
+    "DelegationRelation": {
+      "type": "string",
+      "enum": [
+        "helper",
+        "session",
+        "watch"
+      ]
+    },
     "SessionLifetime": {
       "type": "string",
       "enum": [
@@ -288,6 +302,9 @@
         },
         "reportDeliveredAt": {
           "type": "string"
+        },
+        "watched": {
+          "type": "boolean"
         }
       },
       "required": [

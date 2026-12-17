@@ -545,6 +545,15 @@ export interface MakeSessionPermanentMessage {
   sessionId: string;
 }
 
+/**
+ * Moves a session out from under the agent that started it. It becomes a
+ * normal chat: top level, permanent, and its questions go to the user.
+ */
+export interface DetachSessionMessage {
+  type: "detach_session";
+  sessionId: string;
+}
+
 export interface RenameSessionMessage {
   type: "rename_session";
   sessionId: string;
@@ -1744,6 +1753,7 @@ export type ClientMessage = { commandId?: string } & (
   | SetCodexCollaborationModeMessage
   | DeleteSessionMessage
   | MakeSessionPermanentMessage
+  | DetachSessionMessage
   | RenameSessionMessage
   | DismissTasksMessage
   | ClearContextMessage

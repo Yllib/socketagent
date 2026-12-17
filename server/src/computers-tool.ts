@@ -2,9 +2,10 @@ import { z } from "zod";
 import type { ComputerAccess, ComputerConfirm } from "./protocol";
 import { errorMessage } from "./value-guards";
 import type { McpTextResult } from "./app-tool-handlers";
+import { TRANSCRIPT_ACCESS_DENIED } from "./transcript-access";
 
 export const COMPUTERS_TOOL_DESCRIPTION =
-  "Act on SocketAgent sessions and on the user's other computers that are linked to this one. list shows linked computers with online state and what each allows, plus known computers that are not linked yet. run executes a shell command on a computer and returns its output. sessions, transcript and search read a computer's SocketAgent sessions. message sends text to an existing session, running or idle: a running one gets it at its next safe point, an idle one resumes with it, and the text names this chat as the sender so the agent does not take it for the user. Leave computer out of sessions, transcript, search and message to act on this computer's sessions. subscribe makes every turn a session on this computer finishes report to this chat, including turns the user starts there, until unsubscribe. Each report starts a turn here, so subscribe only when the user asks you to follow a session or your work depends on what it does next. When you act on a known computer that is not linked, or whose link lacks the access the action needs, the user sees a card in this chat showing that action and the call waits for the answer. The user may allow that action alone, link until the end of the day, or link until removed. request_access asks for a link without a specific action. The target computer enforces access and may ask the user to approve each action; that card also appears here and the call waits for it. To run a full agent on another computer, use AgentSession with the computer argument.";
+  "Act on SocketAgent sessions and on the user's other computers that are linked to this one. list shows linked computers with online state and what each allows, plus known computers that are not linked yet. run executes a shell command on a computer and returns its output. sessions lists a computer's SocketAgent sessions. transcript and search read them; on this computer each asks the user with a card in this chat, except for this chat's own session and helpers it started. message sends text to an existing session, running or idle: a running one gets it at its next safe point, an idle one resumes with it, and the text names this chat as the sender so the agent does not take it for the user. Leave computer out of sessions, transcript, search and message to act on this computer's sessions. subscribe asks the user with a card, then makes every turn a session on this computer finishes report to this chat, including turns the user starts there, until unsubscribe. Each report starts a turn here, so subscribe only when the user asks you to follow a session or your work depends on what it does next. When you act on a known computer that is not linked, or whose link lacks the access the action needs, the user sees a card in this chat showing that action and the call waits for the answer. The user may allow that action alone, link until the end of the day, or link until removed. request_access asks for a link without a specific action. The target computer enforces access and may ask the user to approve each action; that card also appears here and the call waits for it. To run a full agent on another computer, use AgentSession with the computer argument.";
 
 export const COMPUTERS_TOOL_INPUT = {
   action: z.enum(["list", "run", "sessions", "transcript", "search", "message", "subscribe", "unsubscribe", "request_access"]).describe("list linked computers; run a command; list sessions; read a transcript; search transcripts; message an existing session; subscribe to or unsubscribe from a session's finished turns; or ask the user to link a computer"),
@@ -65,6 +66,14 @@ export interface LocalSessionsHost {
   sessionId: string;
   title?: string;
   listSessions(limit: number): unknown[];
+  /**
+   * Whether this chat may read that session's transcript now: its own, a
+   * helper it supervises, one the user always allows, or one the user just
+   * allowed on a card. Throws when there is no such session.
+   */
+  allowTranscriptRead(sessionId: string): Promise<boolean>;
+  /** The same for a search of every transcript on this computer. */
+  allowTranscriptSearch(query: string): Promise<boolean>;
   readTranscript(sessionId: string, afterSeq: number | undefined, limit: number | undefined): unknown;
   searchTranscripts(query: string, limit: number): Promise<unknown[]>;
   messageSession(sessionId: string, prompt: string, from: string): Promise<SessionMessageResult>;
@@ -78,12 +87,16 @@ export async function localSessionsAction(
   switch (args.action) {
     case "sessions":
       return { sessions: host.listSessions(Math.min(200, args.limit ?? 30)) };
-    case "transcript":
-      if (!args.session_id) throw new Error("transcript requires session_id");
-      return host.readTranscript(args.session_id, args.after_seq, args.limit);
+    case "transcript": {
+      const target = args.session_id?.trim();
+      if (!target) throw new Error("transcript requires session_id");
+      if (!await host.allowTranscriptRead(target)) throw new Error(TRANSCRIPT_ACCESS_DENIED);
+      return host.readTranscript(target, args.after_seq, args.limit);
+    }
     case "search": {
       const query = args.query?.trim();
       if (!query) throw new Error("search requires query");
+      if (!await host.allowTranscriptSearch(query)) throw new Error(TRANSCRIPT_ACCESS_DENIED);
       return { hits: await host.searchTranscripts(query, args.limit ?? 20) };
     }
     case "message": {

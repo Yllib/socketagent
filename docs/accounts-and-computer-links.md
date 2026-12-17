@@ -783,6 +783,15 @@ For kind `link`, the app sets up the link (below) first and then answers
     computer's own sessions. A local message names the sending chat and its
     session ID, so the recipient can answer the same way. AgentSession still
     manages only the children a chat started.
+  - A local transcript or search shows the user a Transcript access card in
+    the calling chat, in every permission mode: Allow once, Always allow or
+    Deny. A chat reads its own transcript and a helper it still supervises
+    without one. Always allow is kept in `transcript-access-grants.json`, per
+    calling session and target for a read and per calling session for a
+    search, and goes when either session is deleted. Remember's `search_all`
+    and `source_id` reads use the same card and grants, and so does
+    AgentSession tail on a session that is not the caller's helper.
+    `subscribe` shows an Allow or Deny card for each new subscription.
   - `request_access {computer, access, reason}`: posts a `computer_access_request`
     card of kind `link` in the chat. When the user allows it, the app
     creates the link.

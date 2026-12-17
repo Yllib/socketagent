@@ -2,6 +2,7 @@ import { BACKENDS } from "./protocol";
 import type { ClientTransport } from "./client-transport";
 import { isRecord, unknownArray } from "./value-guards";
 import { requestTranscriptAccess } from "./transcript-access-approval";
+import type { TranscriptAccessChoice, TranscriptAccessRequest } from "./transcript-access";
 import { query, createSdkMcpServer, tool, forkSession as sdkForkSession, type ElicitationRequest, type ElicitationResult, type Settings, type PermissionMode, type SDKTaskStartedMessage, type SDKTaskProgressMessage, type SDKTaskUpdatedMessage, type McpServerConfig, type SDKModelRefusalFallbackMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { rememberClaudePlanUsage } from "./claude-plan-usage-cache";
@@ -3113,6 +3114,12 @@ export class ClaudeSession {
     };
   }
 
+  /** Shows the Transcript access card to this chat's user and waits, whatever the permission mode. */
+  askTranscriptAccess(request: TranscriptAccessRequest, signal?: AbortSignal): Promise<TranscriptAccessChoice> {
+    if (this._stopRequested) return Promise.resolve("deny");
+    return requestTranscriptAccess(this.getSessionContext(), request, signal ?? this.abortController?.signal);
+  }
+
   /** The question with this ID while it still waits for an answer. */
   pendingQuestion(questionId: string): QuestionServerMessage | undefined {
     const data = this.pendingQuestions.get(questionId)?.questionData;
@@ -3701,7 +3708,7 @@ export class ClaudeSession {
         this.onMonitorOutput(text);
         return true;
       },
-        requestTranscriptAccess: (detail) => this._stopRequested ? Promise.resolve(false) : requestTranscriptAccess(this.getSessionContext(), detail, this.abortController?.signal),
+        requestTranscriptAccess: (request) => this.askTranscriptAccess(request),
         manageAgentSession: (args) => {
           if (!this.onAgentSessionRequest) {
             throw new Error("AgentSession runtime is not attached");

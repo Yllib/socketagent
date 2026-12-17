@@ -74,6 +74,7 @@ import { toolApprovalMarkdown } from "./tool-approval";
 import { getCachedModelCatalog, modelCatalogIsFresh, saveCachedModelCatalog } from "./model-catalog-store";
 import { recordModelChange } from "./model-change";
 import { requestTranscriptAccess } from "./transcript-access-approval";
+import type { TranscriptAccessChoice, TranscriptAccessRequest } from "./transcript-access";
 import { isRecord, unknownArray } from "./value-guards";
 import { promptTitle } from "./prompt-title";
 import { recordSessionMemoryContextUsage, remapSessionMemory } from "./session-memory-store";
@@ -774,6 +775,12 @@ export class GeminiSession {
 
   // ─── Questions ────────────────────────────────────────────────────
 
+  /** Shows the Transcript access card to this chat's user and waits, whatever the permission mode. */
+  askTranscriptAccess(request: TranscriptAccessRequest, signal?: AbortSignal): Promise<TranscriptAccessChoice> {
+    if (this._abortRequested) return Promise.resolve("deny");
+    return requestTranscriptAccess(this.getSessionContext(), request, signal);
+  }
+
   pendingQuestion(questionId: string): QuestionServerMessage | undefined {
     const data = this.pendingQuestions.get(questionId)?.questionData;
     return data?.type === "question" ? data : undefined;
@@ -1324,7 +1331,7 @@ export class GeminiSession {
         if (!this.onComputersRequest) throw new Error("Computers runtime is not attached");
         return this.onComputersRequest(args, signal);
       },
-      requestTranscriptAccess: (detail) => this._abortRequested ? Promise.resolve(false) : requestTranscriptAccess(this.getSessionContext(), detail),
+      requestTranscriptAccess: (request) => this.askTranscriptAccess(request),
       requestPluginAuthorization: async (pluginName) => {
         const plugin = this._plugins.find((candidate) => candidate.name === pluginName);
         if (!plugin?.requestAuthorization) throw new Error(`Private integration is not available: ${pluginName}`);

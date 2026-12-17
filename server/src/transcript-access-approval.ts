@@ -2,8 +2,16 @@ import type { ServerMessage, HistoryEntry, QuestionServerMessage } from "./proto
 import { createInteractiveRequestId } from "./interactive-request-id";
 import { waitForInteractiveAnswer, type PendingInteractiveAnswer } from "./interactive-answer";
 import { markQuestionAnswered } from "./session-store";
+import {
+  ALLOW, ALLOW_ALWAYS, ALLOW_ONCE, DENY, TRANSCRIPT_ACCESS_HEADER, TRANSCRIPT_ACCESS_QUESTION_PREFIX,
+  type TranscriptAccessChoice, type TranscriptAccessRequest,
+} from "./transcript-access";
 
-/** Always asks the connected user, independent of the agent's permission mode. */
+/**
+ * Shows the Transcript access card and waits for the user. It always asks,
+ * independent of the agent's permission mode. A session with no ID, an
+ * aborted turn and any answer that is not one of the card's choices all deny.
+ */
 export async function requestTranscriptAccess(
   ctx: {
     sessionId: string;
@@ -11,17 +19,21 @@ export async function requestTranscriptAccess(
     send(message: ServerMessage): void;
     appendHistory(entry: HistoryEntry): void;
   },
-  detail: string,
+  request: TranscriptAccessRequest,
   signal?: AbortSignal,
-): Promise<boolean> {
-  if (!ctx.sessionId || signal?.aborted) return false;
-  const questionId = createInteractiveRequestId("transcript_access");
-  const question = "The agent would like to access historical transcripts from all sessions on this server, including cleared-context archives.\n\n"
-    + detail + "\n\nAllow this request only? Later searches and reads require approval again.";
+): Promise<TranscriptAccessChoice> {
+  if (!ctx.sessionId || signal?.aborted) return "deny";
+  const questionId = createInteractiveRequestId(TRANSCRIPT_ACCESS_QUESTION_PREFIX);
+  const allow = request.always ? ALLOW_ONCE : ALLOW;
+  const question = [
+    request.summary,
+    request.detail,
+    ...(request.always ? [`${ALLOW_ONCE} covers this request only. ${request.always}`] : []),
+  ].join("\n\n");
   const message: QuestionServerMessage = {
     type: "question", questionId, sessionId: ctx.sessionId,
-    questions: [{ question, header: "Transcript access", multiSelect: false,
-      options: [{ label: "Allow once" }, { label: "Deny" }] }],
+    questions: [{ question, header: TRANSCRIPT_ACCESS_HEADER, multiSelect: false,
+      options: [{ label: allow }, ...(request.always ? [{ label: ALLOW_ALWAYS }] : []), { label: DENY }] }],
   };
   ctx.appendHistory({ role: "question", content: "", questionId,
     questions: message.questions, timestamp: new Date().toISOString() });
@@ -30,6 +42,7 @@ export async function requestTranscriptAccess(
     ctx.send({ type: "question_answered", questionId, sessionId: ctx.sessionId, answers: {} });
   });
   ctx.send(message);
-  const answers = await waiting;
-  return answers?.[question] === "Allow once";
+  const answer = (await waiting)?.[question];
+  if (answer === allow) return "once";
+  return request.always && answer === ALLOW_ALWAYS ? "always" : "deny";
 }

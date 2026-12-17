@@ -25,7 +25,7 @@ test('global access waits for a user card; deny, cancel, and missing authorizati
   const denied = await handleRememberTool(ctx, {action:'search_all',query:'globalneedle'});
   assert.equal(denied.isError,true);
   assert.ok(!denied.content[0].text.includes('secret project'));
-  ctx.requestTranscriptAccess = detail => requestTranscriptAccess({sessionId:'requester',pendingQuestions:pending,send:ctx.send,appendHistory:e=>store.appendHistory('requester',e)}, detail);
+  ctx.requestTranscriptAccess = request => requestTranscriptAccess({sessionId:'requester',pendingQuestions:pending,send:ctx.send,appendHistory:e=>store.appendHistory('requester',e)}, request);
   let completed = false;
   const response = handleRememberTool(ctx,{action:'search_all',query:'globalneedle'}).then(r=>{completed=true;return r;});
   await new Promise(r=>setImmediate(r));
@@ -51,7 +51,8 @@ test('approved search finds other sessions and clear-context archives; every rea
   store.appendHistory('cleared',{role:'user',content:'globalneedle archived project',timestamp:'2026-09-02T00:00:00Z'});
   store.clearSessionContext('cleared','/tmp');
   let approvals=0;
-  const ctx={getSessionId:()=> 'requester',requestTranscriptAccess:async()=>{approvals++;return true;}};
+  /** @type {import('#server/app-tool-handlers').AppToolContext} */
+  const ctx={getSessionId:()=> 'requester',send:()=>{},requestTranscriptAccess:async()=>{approvals++;return 'once';}};
   const result=parse(await handleRememberTool(ctx,{action:'search_all',query:'globalneedle'}));
   assert.equal(result.results.length,2);
   const archived=result.results.find(r=>r.archived);
@@ -60,14 +61,36 @@ test('approved search finds other sessions and clear-context archives; every rea
   assert.match(entry.content[0].text,/archived project/);
   assert.equal(approvals,2);
   assert.equal(store.rememberSearchHistory('cleared',{query:'globalneedle'}).length,0);
-  ctx.requestTranscriptAccess=async()=>false;
+  ctx.requestTranscriptAccess=async()=>'deny';
   assert.equal((await handleRememberTool(ctx,{action:'context',source_id:archived.source_id,session_seq:archived.session_seq})).isError,true);
   assert.equal((await handleRememberTool(ctx,{action:'search',query:'globalneedle',source_id:archived.source_id})).isError,true);
-  ctx.requestTranscriptAccess=async()=>true;
+  ctx.requestTranscriptAccess=async()=>'once';
   assert.equal((await handleRememberTool(ctx,{action:'get',source_id:'archive:../../outside_history.json',session_seq:1})).isError,true);
   const first=parse(await handleRememberTool(ctx,{action:'search_all',query:'globalneedle',limit:1}));
   const second=parse(await handleRememberTool(ctx,{action:'search_all',query:'globalneedle',limit:1,offset:1}));
   assert.notEqual(first.results[0].source_id,second.results[0].source_id);
+});
+
+test('Always allow on a search covers later searches by that chat and no reads', async () => {
+  /** @type {string[]} */
+  const asked=[];
+  /** @type {import('#server/transcript-access').TranscriptAccessChoice} */
+  let answer='always';
+  /** @type {import('#server/app-tool-handlers').AppToolContext} */
+  const ctx={getSessionId:()=> 'always-requester',send:()=>{},requestTranscriptAccess:async request=>{asked.push(request.detail);return answer;}};
+  const found=parse(await handleRememberTool(ctx,{action:'search_all',query:'globalneedle'}));
+  answer='deny';
+  assert.equal(parse(await handleRememberTool(ctx,{action:'search_all',query:'globalneedle'})).results.length,found.results.length);
+  assert.equal(asked.length,1,'the second search did not ask');
+  const live=found.results.find(r=>!r.archived);
+  assert.ok(live);
+  assert.equal((await handleRememberTool(ctx,{action:'get',source_id:live.source_id,entry_id:live.entry_id})).isError,true);
+  assert.equal(asked.length,2,'the read asked');
+  assert.match(asked[1],/other-session/);
+  // Another chat has no grant of its own.
+  /** @type {import('#server/app-tool-handlers').AppToolContext} */
+  const other={getSessionId:()=> 'someone-else',send:()=>{},requestTranscriptAccess:async()=>'deny'};
+  assert.equal((await handleRememberTool(other,{action:'search_all',query:'globalneedle'})).isError,true);
 });
 
 test('Codex automatic approval mode cannot bypass transcript approval, and abort cancels it', async () => {

@@ -2358,23 +2358,39 @@ export async function rememberSearchAllHistory(options: RememberSearchOptions) {
   return hits.slice(offset, offset + limit);
 }
 
+/**
+ * What a search_all source_id names: the session, whether it is one of that
+ * session's cleared-context archives, and the ID its entries are indexed
+ * under. Throws on an ID search_all could not have returned.
+ */
+export function rememberSourceSession(sourceId: string): { id: string; sessionId: string; archived: boolean } {
+  if (sourceId.startsWith("archive:")) {
+    const id = sourceId.slice(8);
+    const parsed = parseArchiveFilename(id);
+    if (path.basename(id) !== id || id.includes("\\") || parsed?.kind !== "history" || !parsed.sid) {
+      throw new Error("Invalid archive source_id");
+    }
+    return { id, sessionId: parsed.sid, archived: true };
+  }
+  if (sourceId.startsWith("session:")) {
+    const id = sourceId.slice(8);
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid session source_id");
+    return { id, sessionId: id, archived: false };
+  }
+  throw new Error("Use source_id returned by search_all");
+}
+
 export async function rememberReadGlobalHistory(sourceId: string, selector: {
   entryId?: string; sessionSeq?: number; before?: number; after?: number;
 }): Promise<HistoryEntry[]> {
+  const { id, archived } = rememberSourceSession(sourceId);
   let database: TranscriptDatabase;
-  let id: string;
-  if (sourceId.startsWith("archive:")) {
-    id = sourceId.slice(8);
-    if (path.basename(id) !== id || id.includes("\\") || parseArchiveFilename(id)?.kind !== "history") {
-      throw new Error("Invalid archive source_id");
-    }
+  if (archived) {
     database = await syncRememberArchiveIndex();
-  } else if (sourceId.startsWith("session:")) {
-    id = sourceId.slice(8);
-    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid session source_id");
+  } else {
     ensureHistoryDatabaseSession(id);
     database = historyDatabase();
-  } else throw new Error("Use source_id returned by search_all");
+  }
   const entries = selector.before !== undefined || selector.after !== undefined
     ? database.context(id, selector.sessionSeq!, selector.before ?? 0, selector.after ?? 0)
     : [selector.entryId ? database.getByEntryId(id, selector.entryId)

@@ -209,6 +209,10 @@ import {
   updateDelegatedAgentRun,
 } from "./delegated-agent-store";
 import { isHelperDelegation, recordsOwedWatchedTurn, subscriptionWouldLoop } from "./session-subscriptions";
+import {
+  allowSubscription, allowTranscriptRead, allowTranscriptSearch, isTranscriptAccessQuestion, sessionLabel,
+  transcriptAccessGrants, TRANSCRIPT_ACCESS_DENIED, type TranscriptAccessCaller, type TranscriptAccessHost,
+} from "./transcript-access";
 import { resolveDelegationSupervisorSessionId } from "./delegation-lineage";
 import { routeRunningDelegatedAgentMessage } from "./delegated-agent-message-route";
 import {
@@ -1411,6 +1415,7 @@ async function deleteSessionCompletely(sid: string): Promise<void> {
   const sessionInfo = getSession(sid) || await getCodexNativeThreadSessionInfo(sid, getDefaultCwd()) || undefined;
   const result = deleteSessionArtifacts(sid, sessionInfo);
   deleteHtmlPlansForSession(sid);
+  transcriptAccessGrants().removeSession(sid);
   invalidateCodexNativeListCache();
   for (const warning of result.warnings) {
     console.warn(`[DeleteSession] ${warning}`);
@@ -2565,17 +2570,34 @@ async function runAutomatedTurn(session: Session, sessionId: string, text: strin
   if (!shuttingDown) reportWatchedTurn(session.getSessionId() || sessionId, startedAt, "completed");
 }
 
-/** Computers action=subscribe: every turn [target] finishes reports to [subscriber] until it unsubscribes. */
-function subscribeToSession(subscriber: string, target: string): string {
-  if (!subscriber) throw new Error("This session has no ID yet; try again after the first reply.");
-  if (subscriber === target) throw new Error("That is this chat's own session");
-  const info = getSession(target);
-  if (!info) throw new Error(`No session ${target} on this computer`);
-  if (aiConnectorStore.grantForSession(target)) throw new Error("That is an AI client's activity log, not an agent session");
-  if (subscriptionWouldLoop(listDelegatedAgents(), subscriber, target)) {
-    throw new Error(`Session ${target} already hears every turn of this chat. Subscribing back would make the two wake each other without end.`);
+/**
+ * Computers action=subscribe: every turn [target] finishes reports to
+ * [subscriber] until it unsubscribes. [approve] shows the user the card for
+ * this subscription, so one that was removed asks again.
+ */
+async function subscribeToSession(
+  subscriber: string,
+  target: string,
+  approve: (label: string) => Promise<boolean>,
+): Promise<string> {
+  const check = () => {
+    if (!subscriber) throw new Error("This session has no ID yet; try again after the first reply.");
+    if (subscriber === target) throw new Error("That is this chat's own session");
+    const info = getSession(target);
+    if (!info) throw new Error(`No session ${target} on this computer`);
+    if (aiConnectorStore.grantForSession(target)) throw new Error("That is an AI client's activity log, not an agent session");
+    if (subscriptionWouldLoop(listDelegatedAgents(), subscriber, target)) {
+      throw new Error(`Session ${target} already hears every turn of this chat. Subscribing back would make the two wake each other without end.`);
+    }
+    return { info, existing: getDelegatedAgent(target, subscriber) };
+  };
+  const asked = check();
+  if (asked.existing?.reportsAllTurns) return `This chat is already subscribed to session ${target}.`;
+  if (!await approve(sessionLabel(target, asked.info.title))) {
+    throw new Error("The user did not allow this, so this chat is not subscribed. Do not follow that session another way.");
   }
-  const existing = getDelegatedAgent(target, subscriber);
+  // The answer can take a while, so the sessions are checked again.
+  const { info, existing } = check();
   if (existing) {
     updateDelegatedAgent(existing.delegationId, { reportsAllTurns: true });
   } else {
@@ -2788,6 +2810,9 @@ const DELEGATED_QUESTION_RETRY_MS = 15_000;
  */
 function reportDelegatedQuestion(child: Session, question: QuestionServerMessage): void {
   if (question.asyncQuestion || reportedDelegatedQuestions.has(question.questionId)) return;
+  // Access to other sessions' transcripts is the user's to give. The card
+  // stays in the child's chat and the supervisor is not asked.
+  if (isTranscriptAccessQuestion(question.questionId)) return;
   const childSessionId = question.sessionId || sessionInstanceId(child) || "";
   // Only a helper's questions go to its supervisor. A chat the agent started
   // for the user, or one it subscribed to, asks the user.
@@ -3362,6 +3387,12 @@ interface DelegationScope {
   remoteSupervisor?: RemoteSupervisor;
   /** The Codex supervisor's running turn, so a Codex child's turn is attributed to it. */
   supervisorTurn?: CodexTurnLineage;
+  /**
+   * Decides a read of a session that is not the supervisor's helper, for a
+   * supervisor on this computer. A linked computer follows its link's access
+   * settings instead and leaves this out.
+   */
+  allowTranscriptRead?(sessionId: string): Promise<boolean>;
 }
 
 async function manageAgentSession(
@@ -3386,6 +3417,7 @@ async function manageAgentSession(
     defaultCwd: supervisor.getCwd(),
     defaultBackend: getSession(supervisorSessionId)?.backend || "claude",
     ...(supervisorTurn ? { supervisorTurn } : {}),
+    allowTranscriptRead: async (target) => transcriptAccessFor(supervisor).read(target),
   }, args);
 }
 
@@ -3472,6 +3504,13 @@ async function manageDelegatedAgents(
     return { action, delegation: record, message: "Delegated agent status." };
   }
   if (action === "tail") {
+    // Only a helper's transcript is the supervisor's to read. A chat it
+    // started for the user, one the user detached and one it only subscribed
+    // to ask the user first, the same as Computers action=transcript.
+    if (record.childSessionId && !isHelperDelegation(record) && scope.allowTranscriptRead
+        && !await scope.allowTranscriptRead(record.childSessionId)) {
+      throw new Error(TRANSCRIPT_ACCESS_DENIED);
+    }
     return {
       action,
       delegation: record,
@@ -3498,6 +3537,9 @@ async function manageDelegatedAgents(
     const child = record.childSessionId ? activeSessions.get(record.childSessionId) : undefined;
     const pending = child?.pendingQuestion(questionId);
     if (!child || !pending) throw new Error(`Question ${questionId} is no longer waiting. It may already be answered.`);
+    if (isTranscriptAccessQuestion(questionId)) {
+      throw new Error("Only the user answers a Transcript access card. It is waiting in that session's chat.");
+    }
     const answers = answersForQuestion(pending, args.answers ?? []);
     child.resolveQuestion(questionId, answers);
     child.send({ type: "question_answered", questionId, sessionId: pending.sessionId, answers });
@@ -4283,6 +4325,46 @@ function listComputersForAgent(): ComputersToolListEntry[] {
 }
 
 /**
+ * How [session] asks its user for another session's transcript. A session
+ * with no ID yet is refused before any card, since nothing could be granted
+ * to it.
+ */
+function transcriptAccessFor(session: Session, signal?: AbortSignal): {
+  host: TranscriptAccessHost;
+  caller: TranscriptAccessCaller;
+  /** A decision counts only while the session still has the ID that asked. */
+  settled(decision: Promise<boolean>): Promise<boolean>;
+  /** Decides a read of one session's live transcript. Throws when there is no such session. */
+  read(target: string): Promise<boolean>;
+} {
+  const sessionId = session.getSessionId()?.trim() || "";
+  if (!sessionId) throw new Error("This session has no ID yet; try again after the first reply.");
+  const host: TranscriptAccessHost = {
+    grants: transcriptAccessGrants(),
+    delegationsForChild,
+    ask: (request) => session.askTranscriptAccess(request, signal),
+  };
+  const caller = { sessionId, supervisorSessionId: delegationSupervisorForSession(session) };
+  const settled = async (decision: Promise<boolean>): Promise<boolean> => {
+    const allowed = await decision;
+    if ((session.getSessionId()?.trim() || "") !== sessionId) {
+      throw new Error("Session changed while awaiting approval; request access again");
+    }
+    return allowed;
+  };
+  return {
+    host,
+    caller,
+    settled,
+    read: async (target) => {
+      const info = getSession(target);
+      if (!info) throw new Error(`No session ${target} on this computer`);
+      return settled(allowTranscriptRead(host, caller, { sessionId: target, label: sessionLabel(target, info.title) }));
+    },
+  };
+}
+
+/**
  * The Computers tool. run and request_access talk to one linked computer.
  * sessions, transcript, search and message do too when computer is given,
  * and act on this computer's sessions when it is left out.
@@ -4294,6 +4376,11 @@ async function manageComputers(session: Session, args: ComputersToolArgs, signal
       sessionId,
       title: getSession(sessionId)?.title,
       listSessions: listLocalSessions,
+      allowTranscriptRead: async (target) => transcriptAccessFor(session, signal).read(target),
+      allowTranscriptSearch: async (query) => {
+        const access = transcriptAccessFor(session, signal);
+        return access.settled(allowTranscriptSearch(access.host, access.caller, `Search: ${query}`));
+      },
       readTranscript: readLocalTranscript,
       searchTranscripts: searchLocalTranscripts,
       messageSession: messageExistingSession,
@@ -4304,9 +4391,10 @@ async function manageComputers(session: Session, args: ComputersToolArgs, signal
     const target = args.session_id?.trim();
     if (!target) throw new Error(`${args.action} requires session_id. Use Computers action=sessions to find it.`);
     const subscriber = delegationSupervisorForSession(session);
-    return args.action === "subscribe"
-      ? subscribeToSession(subscriber, target)
-      : unsubscribeFromSession(subscriber, target);
+    if (args.action === "unsubscribe") return unsubscribeFromSession(subscriber, target);
+    const access = transcriptAccessFor(session, signal);
+    return subscribeToSession(subscriber, target, (label) =>
+      access.settled(allowSubscription(access.host, access.caller, { sessionId: target, label })));
   }
   switch (args.action) {
     case "list":
@@ -6878,7 +6966,7 @@ function createConnectionHandler(
         }
         if (answerHandled) break;
         // Expired transcript approvals never become prompts or authorize a later request.
-        if (qId.startsWith("transcript_access_") || qId.startsWith("resume_context_")) {
+        if (isTranscriptAccessQuestion(qId) || qId.startsWith("resume_context_")) {
           const resolved = answerSession?.resolveQuestion(qId, msg.answers) ?? false;
           if (!resolved && answerSid && qId.startsWith("resume_context_")) markQuestionAnswered(answerSid, qId, {});
           sendJson({ type: "question_answered", questionId: qId, sessionId: answerSid,

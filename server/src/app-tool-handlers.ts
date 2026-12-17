@@ -28,6 +28,8 @@ import {
   rememberSearchHistory,
   rememberSearchAllHistory,
   rememberReadGlobalHistory,
+  rememberSourceSession,
+  getSession,
   removeHtmlPlanHistoryEntries,
   saveTodos,
 } from "./session-store";
@@ -51,6 +53,11 @@ import type {
   DelegatedAgentRecord,
 } from "./delegated-agent-types";
 import type { ComputersToolExecutor } from "./computers-tool";
+import { delegationsForChild } from "./delegated-agent-store";
+import {
+  allowTranscriptRead, allowTranscriptSearch, sessionLabel, transcriptAccessGrants, TRANSCRIPT_ACCESS_DENIED,
+  type TranscriptAccessChoice, type TranscriptAccessRequest,
+} from "./transcript-access";
 import {
   deleteSessionMemoryEntry,
   getSessionMemoryState,
@@ -87,7 +94,8 @@ export interface AppToolContext {
   manageComputers?: ComputersToolExecutor;
   getAbortSignal?(): AbortSignal | undefined;
   reportSubagentAssignment?(agentPath: string, prompt: string): boolean;
-  requestTranscriptAccess?(detail: string): Promise<boolean>;
+  /** Shows the Transcript access card in this chat and waits for the user. */
+  requestTranscriptAccess?(request: TranscriptAccessRequest): Promise<TranscriptAccessChoice>;
   requestPluginAuthorization?(pluginName: string): Promise<boolean>;
   /** A new child's parent board project, until the child has a session ID. */
   getProjectBoardHint?(): string | null;
@@ -1687,12 +1695,27 @@ export async function handleRememberTool(
       if (args.action === "get" && !args.entry_id && !(Number.isSafeInteger(args.session_seq) && args.session_seq! > 0)) throw new Error("entry_id or session_seq is required for get");
       if (args.action === "context" && !(Number.isSafeInteger(args.session_seq) && args.session_seq! > 0)) throw new Error("session_seq is required for context");
       if ((args.offset ?? 0) > 1000) throw new Error("Narrow the search before paging beyond 1000 matches");
-      const detail = args.action === "search_all"
-        ? `Search: ${args.query}\nRoles: ${(args.roles?.length ? args.roles : ["user", "assistant"]).join(", ")}`
-        : `Read ${args.action === "context" ? "surrounding messages" : "a message"} from ${args.source_id}`;
-      if (!ctx.requestTranscriptAccess || !await ctx.requestTranscriptAccess(detail)) {
-        return { isError: true, content: [{ type: "text", text: "Historical transcript access was not approved. No global transcript data was read. Do not bypass this decision through files or other tools." }] };
-      }
+      // The same decision Computers transcript and search make, on the same
+      // grants. A chat that cannot show the card is refused.
+      const denied: McpTextResult = { isError: true, content: [{ type: "text", text: TRANSCRIPT_ACCESS_DENIED }] };
+      const ask = ctx.requestTranscriptAccess;
+      if (!ask) return denied;
+      const access = {
+        grants: transcriptAccessGrants(),
+        delegationsForChild,
+        ask: (request: TranscriptAccessRequest) => ask.call(ctx, request),
+      };
+      const caller = { sessionId, supervisorSessionId: ctx.getDelegationSupervisorSessionId?.() || sessionId };
+      const source = args.source_id ? rememberSourceSession(args.source_id) : undefined;
+      const allowed = source
+        ? await allowTranscriptRead(access, caller, {
+          sessionId: source.sessionId,
+          label: sessionLabel(source.sessionId, getSession(source.sessionId)?.title),
+          archived: source.archived,
+        })
+        : await allowTranscriptSearch(access, caller,
+          `Search: ${args.query}\nRoles: ${(args.roles?.length ? args.roles : ["user", "assistant"]).join(", ")}`);
+      if (!allowed) return denied;
       if (ctx.getSessionId() !== sessionId) throw new Error("Session changed while awaiting approval; request access again");
       if (args.action === "search_all") {
         const hits = await rememberSearchAllHistory({ query: args.query!.trim(),

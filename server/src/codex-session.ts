@@ -17,6 +17,7 @@ import { promptTitle } from "./prompt-title";
 import { deliverCodexInstructions, invalidateCodexInstructions } from "./codex-instruction-delivery";
 import { CodexRealtimeBridge, parseRealtimeVoices, type CodexRealtimeVoices } from "./codex-realtime";
 import { requestTranscriptAccess } from "./transcript-access-approval";
+import type { TranscriptAccessChoice, TranscriptAccessRequest } from "./transcript-access";
 /**
  * Codex backend mirroring claude-session.ts. Drives the OpenAI Codex app-server
  * protocol under the user's ChatGPT subscription (auth_mode: "chatgpt" in
@@ -1763,6 +1764,12 @@ export class CodexSession {
   }
   setKokoroVoice(v: string): void { this._kokoroVoice = v; }
   setKokoroSpeed(s: number): void { this._kokoroSpeed = s; }
+  /** Shows the Transcript access card to this chat's user and waits, whatever the permission mode. */
+  askTranscriptAccess(request: TranscriptAccessRequest, signal?: AbortSignal): Promise<TranscriptAccessChoice> {
+    if (this._abortRequested) return Promise.resolve("deny");
+    return requestTranscriptAccess(this.getSessionContext(), request, signal);
+  }
+
   /** The question with this ID while it still waits for an answer. */
   pendingQuestion(questionId: string): QuestionServerMessage | undefined {
     const data = this.pendingQuestions.get(questionId)?.questionData;
@@ -4155,7 +4162,7 @@ export class CodexSession {
       },
       reportSubagentAssignment: (agentPath, prompt) =>
         this.reportCodexSubagentAssignment(agentPath, prompt),
-      requestTranscriptAccess: (detail) => this._abortRequested ? Promise.resolve(false) : requestTranscriptAccess(this.getSessionContext(), detail),
+      requestTranscriptAccess: (request) => this.askTranscriptAccess(request),
       requestPluginAuthorization: async (pluginName) => {
         const plugin = this._plugins.find((candidate) => candidate.name === pluginName);
         if (!plugin?.requestAuthorization) {

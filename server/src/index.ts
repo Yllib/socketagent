@@ -210,7 +210,7 @@ import {
 } from "./delegated-agent-store";
 import { isHelperDelegation, recordsOwedWatchedTurn, subscriptionWouldLoop } from "./session-subscriptions";
 import {
-  allowSubscription, allowTranscriptRead, allowTranscriptSearch, isTranscriptAccessQuestion, sessionLabel,
+  allowSubscription, allowTranscriptRead, allowTranscriptSearch, isTranscriptAccessQuestion, searchDetail, sessionLabel,
   transcriptAccessGrants, TRANSCRIPT_ACCESS_DENIED, type TranscriptAccessCaller, type TranscriptAccessHost,
 } from "./transcript-access";
 import {
@@ -3595,6 +3595,10 @@ async function manageDelegatedAgents(
       + " Send it a prompt with Computers action=message.",
     );
   }
+  // A chat started for the user, or one the user detached, asks the user.
+  if (action === "answer" && !isHelperDelegation(record)) {
+    throw new Error(`Session ${record.childSessionId} is the user's own chat, not your helper. The user answers its questions there.`);
+  }
   if (action === "stop") {
     return {
       action,
@@ -4452,7 +4456,7 @@ async function manageComputers(session: Session, args: ComputersToolArgs, signal
       allowTranscriptRead: async (target) => transcriptAccessFor(session, signal).read(target),
       allowTranscriptSearch: async (query) => {
         const access = transcriptAccessFor(session, signal);
-        return access.settled(allowTranscriptSearch(access.host, access.caller, `Search: ${query}`));
+        return access.settled(allowTranscriptSearch(access.host, access.caller, searchDetail(query)));
       },
       readTranscript: readLocalTranscript,
       searchTranscripts: searchLocalTranscripts,

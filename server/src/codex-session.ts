@@ -110,7 +110,10 @@ import { GeminiSession } from "./gemini-session";
 import { maybeSendAgentAttentionPush } from "./push-notifications";
 import { LatestSnapshotDispatcher } from "./latest-snapshot-dispatcher";
 import { createInteractiveRequestId } from "./interactive-request-id";
-import { oldestOpenedAt, waitForInteractiveAnswer, type PendingInteractiveAnswer, type QuestionNotice } from "./interactive-answer";
+import {
+  oldestOpenedAt, USER_ONLY_APPROVAL, waitForInteractiveAnswer,
+  type PendingInteractiveAnswer, type PermissionRequest, type QuestionNotice,
+} from "./interactive-answer";
 import { buildCodexRateLimitEvents } from "./rate-limit-events";
 import { recordRateLimitEvent } from "./rate-limit-cache";
 import { codexCaptureHookArgs } from "./codex-capture-hook-config";
@@ -4551,6 +4554,9 @@ export class CodexSession {
       sessionId,
       mcpServerName: serverName,
     };
+    // A request with no form fields is an approve or decline card.
+    const waiting = this.openAppServerCard(questionId, questionMessage,
+      prepared.fallbackApproval ? USER_ONLY_APPROVAL : undefined);
     this.send(questionMessage);
     if (sessionId) {
       appendHistory(sessionId, {
@@ -4564,9 +4570,7 @@ export class CodexSession {
     console.log(
       `[codex app-server] awaiting MCP elicitation server=${serverName || "unknown"} mode=${prepared.mode} questionId=${questionId} message=${prepared.message.slice(0, 160)}`,
     );
-    const answers = await new Promise<Record<string, string>>((resolve) => {
-      this.pendingQuestions.set(questionId, { questionId, resolve, questionData: questionMessage, openedAt: Date.now() });
-    });
+    const answers = await waiting;
     this.clearAppServerQuestionMapping(questionId);
     if (confirmation && fallbackQuestion) {
       const answer = String(answers[fallbackQuestion.question] || "");
@@ -4580,6 +4584,32 @@ export class CodexSession {
       `[codex app-server] answered MCP elicitation server=${serverName || "unknown"} action=${result.action} questionId=${questionId}`,
     );
     respond({ result });
+  }
+
+  /**
+   * Registers the wait for a card this class builds by hand. Call it before
+   * sending the card, so the server sees [permission] as it decides who
+   * answers. The outcome reaches onSettled, which closes a copy of the card
+   * shown in a supervising session.
+   */
+  private openAppServerCard(
+    questionId: string,
+    questionData: ServerMessage,
+    permission?: PermissionRequest,
+  ): Promise<Record<string, string>> {
+    return new Promise((resolve) => {
+      const entry: PendingInteractiveAnswer = {
+        questionId,
+        questionData,
+        openedAt: Date.now(),
+        resolve: (answers) => {
+          resolve(answers);
+          entry.onSettled?.(answers);
+        },
+        ...(permission ? { permission } : {}),
+      };
+      this.pendingQuestions.set(questionId, entry);
+    });
   }
 
   private async handleAppServerUserInput(
@@ -4650,6 +4680,22 @@ export class CodexSession {
       questions,
       sessionId,
     };
+    const waiting = this.openAppServerCard(questionId, questionMessage,
+      confirmations.size > 0 ? USER_ONLY_APPROVAL : undefined);
+    const autoResolutionMs = Number(params.autoResolutionMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (Number.isFinite(autoResolutionMs) && autoResolutionMs > 0) {
+      timer = setTimeout(() => {
+        const pending = this.pendingQuestions.get(questionId);
+        if (!pending) return;
+        this.pendingQuestions.delete(questionId);
+        this.clearAppServerQuestionMapping(questionId);
+        if (sessionId) markQuestionAnswered(sessionId, questionId, {});
+        this.send({ type: "question_answered", questionId, sessionId, answers: {} });
+        pending.resolve({});
+      }, autoResolutionMs);
+      timer.unref?.();
+    }
     this.send(questionMessage);
     if (sessionId) {
       appendHistory(sessionId, {
@@ -4660,31 +4706,8 @@ export class CodexSession {
         timestamp: now(),
       });
     }
-
-    const autoResolutionMs = Number(params.autoResolutionMs);
-    const answers = await new Promise<Record<string, string>>((resolve) => {
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const finish = (value: Record<string, string>) => {
-        if (timer) clearTimeout(timer);
-        resolve(value);
-      };
-      this.pendingQuestions.set(questionId, {
-        questionId,
-        resolve: finish,
-        questionData: questionMessage,
-        openedAt: Date.now(),
-      });
-      if (Number.isFinite(autoResolutionMs) && autoResolutionMs > 0) {
-        timer = setTimeout(() => {
-          if (!this.pendingQuestions.delete(questionId)) return;
-          this.clearAppServerQuestionMapping(questionId);
-          if (sessionId) markQuestionAnswered(sessionId, questionId, {});
-          this.send({ type: "question_answered", questionId, sessionId, answers: {} });
-          resolve({});
-        }, autoResolutionMs);
-        timer.unref?.();
-      }
-    });
+    const answers = await waiting;
+    clearTimeout(timer);
     this.clearAppServerQuestionMapping(questionId);
 
     const responseAnswers: Record<string, { answers: string[] }> = {

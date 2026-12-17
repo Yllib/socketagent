@@ -120,6 +120,8 @@ test("holds an app-server elicitation until the routed SocketAgent answer arrive
   const question = sent.find((message) => message.type === "question");
   assert.ok(question, "approval question was sent to the app");
   assert.equal(question.sessionId, "");
+  assert.deepEqual(session.pendingCard(question.questionId)?.permission, { kind: "tool", alwaysAsks: true },
+    "an approve or decline request is the user's to answer");
   assert.equal(session.isBusy, true);
   assert.equal(session.resolveQuestion(question.questionId, {
     [question.questions[0].question]: "Approve",
@@ -172,6 +174,7 @@ test("routes native Codex request_user_input questions and restores question ids
   await new Promise((resolve) => setImmediate(resolve));
   const question = sent.find((message) => message.type === "question");
   assert.ok(question);
+  assert.equal(session.pendingCard(question.questionId)?.permission, undefined, "a plain question carries no permission tag");
   assert.equal(session.resolveQuestion(question.questionId, {
     "How should I deliver it?": "Attach",
   }), true);
@@ -223,12 +226,21 @@ test("offers and remembers connected-app approval for the SocketAgent session", 
   try {
   /** @type {Parameters<import("#server/codex-app-server-client").CodexAppServerRequestResponder>[0] | undefined} */
   let firstResponse;
+  // The tag must be on the waiting card as it is sent: that is when the
+  // server decides whether a supervising agent or the user answers it.
+  /** @type {import("#server/interactive-answer").PermissionRequest | undefined} */
+  let permissionWhenSent;
+  session.onQuestionAsked = (asked) => {
+    permissionWhenSent = session.pendingCard(asked.questionId)?.permission;
+    return "silent";
+  };
   const first = session.handleAppServerRequest(githubApprovalRequest(), (value) => {
     firstResponse = value;
   });
   await new Promise((resolve) => setImmediate(resolve));
   const question = sent.find((message) => message.type === "question");
   assert.ok(question);
+  assert.deepEqual(permissionWhenSent, { kind: "tool", alwaysAsks: true }, "no supervising agent holds a connected-app approval");
   assert.deepEqual(
     question.questions[0].options.map((option) => option.label),
     ["Approve", "Decline", "Allow GitHub for this session"],

@@ -13,6 +13,13 @@ export type PermissionRequest =
   | { kind: "transcript_search" }
   | { kind: "subscribe"; sessionId: string };
 
+/**
+ * An approval the backend asks for in every permission mode, such as a
+ * connected-app confirmation or an MCP server's approve or decline request.
+ * No supervising agent holds it, so the user answers it.
+ */
+export const USER_ONLY_APPROVAL: PermissionRequest = { kind: "tool", alwaysAsks: true };
+
 /** Whether a card just sent should notify the user's phone. */
 export type QuestionNotice = "notify" | "silent";
 

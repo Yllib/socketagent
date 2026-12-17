@@ -2,7 +2,9 @@ import { answersForQuestion, delegatedQuestionPrompt } from "./delegated-agent-q
 import type { DelegatedAgentRecord } from "./delegated-agent-types";
 import type { PendingInteractiveAnswer, PermissionRequest, QuestionNotice } from "./interactive-answer";
 import type { Backend, QuestionServerMessage, ServerMessage } from "./protocol";
-import { ALLOW_ALWAYS, ALLOW_ONCE, readsWithoutAsking, type TranscriptAccessGrants } from "./transcript-access";
+import {
+  ALLOW_ALWAYS, ALLOW_ONCE, readsWithoutAsking, sessionLabel, type TranscriptAccessGrants,
+} from "./transcript-access";
 
 /**
  * Who decides a helper's permission card.
@@ -112,13 +114,16 @@ export function supervisorHoldsPermission(
       return !!current && runsEveryToolCall(current.backend, current.mode);
     }
     case "transcript_read":
-      return (!permission.archived && reads(permission.sessionId)) || own.grants.canRead(supervisor, permission.sessionId);
+      // No grant or exemption covers an archive, so no agent holds it.
+      if (permission.archived) return false;
+      return reads(permission.sessionId) || own.grants.canRead(supervisor, permission.sessionId);
     case "transcript_search":
       return own.grants.canSearch(supervisor);
     case "subscribe":
-      // Its own turns and its helper's are its to share. Otherwise it must
-      // be following that session itself, which the user allowed on a card.
-      return reads(permission.sessionId) || own.subscribed(supervisor, permission.sessionId);
+      // It must be following that session itself, which the user allowed on
+      // a card. Supervising the target is not enough: a subscription outlives
+      // the user detaching that helper. See allowSubscription.
+      return own.subscribed(supervisor, permission.sessionId);
   }
 }
 
@@ -132,12 +137,16 @@ export function supervisorAnswers(answers: Record<string, string>): Record<strin
     [question, answer === ALLOW_ALWAYS ? ALLOW_ONCE : answer]));
 }
 
-/** The helper's card as the user sees it in a supervising session. */
+/**
+ * The helper's card as the user sees it in a supervising session. It names
+ * the helper by label and session ID, since an "Always allow" there is stored
+ * for the helper, not for the chat showing the card.
+ */
 export function bubbledPermissionCard(
   question: QuestionServerMessage,
   bubbledQuestionId: string,
   hostSessionId: string,
-  helperLabel: string,
+  helper: { sessionId: string; label: string },
 ): QuestionServerMessage {
   return {
     type: "question",
@@ -145,7 +154,7 @@ export function bubbledPermissionCard(
     sessionId: hostSessionId,
     questions: question.questions.map((item) => ({
       ...item,
-      question: `Asked by the helper "${helperLabel}".\n\n${item.question}`,
+      question: `Asked by the helper ${sessionLabel(helper.sessionId, helper.label)}.\n\n${item.question}`,
     })),
   };
 }
@@ -324,7 +333,9 @@ export class HelperPermissionCards {
   /** Shows the card to the user in [hostSessionId]. False when it could not be shown. */
   private show(card: WaitingCard, hostSessionId: string): boolean {
     try {
-      const shown = bubbledPermissionCard(card.question, this.host.newQuestionId(), hostSessionId, card.record.label);
+      const shown = bubbledPermissionCard(card.question, this.host.newQuestionId(), hostSessionId, {
+        sessionId: card.childSessionId, label: card.record.label,
+      });
       this.host.showCard(shown);
       card.shown = shown;
       card.decider = undefined;

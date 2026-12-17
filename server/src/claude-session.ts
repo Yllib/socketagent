@@ -12,7 +12,10 @@ import { claudeMessageUuid } from "./claude-message-uuid";
 import { claudeTotalUsage } from "./claude-usage";
 import { readClaudeSupportedModels } from "./claude-model-discovery";
 import { handleClaudeResumeDialog } from "./claude-resume-dialog";
-import { oldestOpenedAt, waitForInteractiveAnswer, type PendingInteractiveAnswer, type PermissionRequest, type QuestionNotice } from "./interactive-answer";
+import {
+  oldestOpenedAt, USER_ONLY_APPROVAL, waitForInteractiveAnswer,
+  type PendingInteractiveAnswer, type PermissionRequest, type QuestionNotice,
+} from "./interactive-answer";
 import { prepareCodexMcpElicitation, resolveCodexMcpElicitation } from "./codex-elicitation";
 import { bashCapturePath, removeBashCapture, unwrapBashCapture, wrapBashForCapture } from "./bash-capture";
 import { toolApprovalMarkdown } from "./tool-approval";
@@ -2852,7 +2855,9 @@ export class ClaudeSession {
       content: prepared.message, questionId, questions: prepared.questions,
       mcpServerName: prepared.serverName, url: prepared.url, timestamp: new Date().toISOString(),
     });
-    const waiting = this._waitForQuestion(questionId, message, signal);
+    // A request with no form fields is an approve or decline card.
+    const waiting = this._waitForQuestion(questionId, message, signal,
+      prepared.fallbackApproval ? USER_ONLY_APPROVAL : undefined);
     this.send(message);
     const answers = await waiting;
     if (!answers) return { action: "cancel" };

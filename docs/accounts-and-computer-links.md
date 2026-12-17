@@ -788,7 +788,9 @@ For kind `link`, the app sets up the link (below) first and then answers
     Deny. A chat reads its own transcript and a helper it still supervises
     without one. Always allow is kept in `transcript-access-grants.json`, per
     calling session and target for a read and per calling session for a
-    search, and goes when either session is deleted. Remember's `search_all`
+    search, and goes when either session is deleted. A cleared-context
+    archive asks every time with Allow or Deny, and no grant covers it.
+    Remember's `search_all`
     and `source_id` reads use the same card and grants, and so does
     AgentSession tail on a session that is not the caller's helper.
     `subscribe` shows an Allow or Deny card for each new subscription.
@@ -799,12 +801,16 @@ For kind `link`, the app sets up the link (below) first and then answers
     holds a tool approval when its mode runs every call without asking
     (super yolo, or bypass on Codex and Gemini), a transcript read or search
     when it would get one without a card, and a subscription when it follows
-    that session itself. When none holds it, the user gets the card in the
+    that session itself. No agent holds an archive read, a Codex
+    connected-app confirmation, or an MCP server's approve or decline
+    request. When none holds it, the user gets the card in the
     top session and their answer there releases the helper; `answer` from an
     agent is refused. An agent's Always allow counts as Allow once. The
     user's Always allow on such a card is stored for the helper that asked.
     A helper whose supervisor is on a linked computer keeps its own card.
-    Plain questions still go to the agent that started the helper.
+    Plain questions still go to the agent that started the helper. An agent
+    answers only its helper's questions, never those of a chat it started
+    for the user or one the user detached.
   - `request_access {computer, access, reason}`: posts a `computer_access_request`
     card of kind `link` in the chat. When the user allows it, the app
     creates the link.

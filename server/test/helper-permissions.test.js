@@ -170,7 +170,7 @@ test("a supervisor that does not hold it is refused, and the user gets the card 
   const [card] = shown;
   assert.equal(card.sessionId, "boss");
   assert.ok(isBubbledPermissionQuestion(card.questionId));
-  assert.match(card.questions[0].question, /^Asked by the helper "helper label"\.\n\nMay I\?/);
+  assert.match(card.questions[0].question, /^Asked by the helper "helper label" \(helper\)\.\n\nMay I\?/);
   assert.deepEqual(card.questions[0].options, question.questions[0].options);
 
   assert.throws(() => cards.answerAsSupervisor("boss", "transcript_access_2", ["Allow once"]), /The user decides this one.*session boss/);
@@ -350,13 +350,40 @@ test("what a supervisor holds: its mode for tool calls, its grants and its own s
   assert.equal(supervisorHoldsPermission(own, "boss", read("own-helper")), true, "a helper it supervises");
   assert.equal(supervisorHoldsPermission(own, "boss", read("standalone")), false, "a chat it started for the user");
   assert.equal(supervisorHoldsPermission(own, "boss", read("stranger")), false);
-  assert.equal(supervisorHoldsPermission(own, "boss", read("own-helper", true)), false, "an archive needs a grant");
+  assert.equal(supervisorHoldsPermission(own, "boss", read("own-helper", true)), false, "nobody holds an archive");
+  assert.equal(supervisorHoldsPermission(own, "boss", read("granted", true)), false, "a read grant does not cover archives");
   assert.equal(supervisorHoldsPermission(own, "searcher", read("granted")), false, "a search grant reads nothing");
 
   assert.equal(supervisorHoldsPermission(own, "searcher", { kind: "transcript_search" }), true);
   assert.equal(supervisorHoldsPermission(own, "boss", { kind: "transcript_search" }), false, "a read grant searches nothing");
 
   assert.equal(supervisorHoldsPermission(own, "boss", { kind: "subscribe", sessionId: "followed" }), true, "it follows that session itself");
-  assert.equal(supervisorHoldsPermission(own, "boss", { kind: "subscribe", sessionId: "boss" }), true, "its own turns");
+  assert.equal(supervisorHoldsPermission(own, "boss", { kind: "subscribe", sessionId: "boss" }), false, "its own turns are not a subscription");
+  assert.equal(supervisorHoldsPermission(own, "boss", { kind: "subscribe", sessionId: "own-helper" }), false,
+    "supervising a helper is not following it");
   assert.equal(supervisorHoldsPermission(own, "boss", { kind: "subscribe", sessionId: "granted" }), false, "a read grant is not a subscription");
+});
+
+test("a helper's subscription to its supervisor's other helper goes to the user, not to the supervisor", async () => {
+  const records = [record("boss", "a"), record("boss", "b")];
+  /** @type {import("#server/helper-permissions").SupervisorPermissions} */
+  const own = {
+    grants: newGrants(),
+    delegationsForChild: (sessionId) => records.filter((entry) => entry.childSessionId === sessionId),
+    subscribed: () => false,
+    permissionMode: () => ({ backend: "codex", mode: "superYolo" }),
+  };
+  const { cards, told, shown } = setup(records, { holds: (supervisor, permission) => supervisorHoldsPermission(own, supervisor, permission) });
+  const helper = new Helper("a");
+  const { question, answer } = helper.ask("transcript_access_9", { kind: "subscribe", sessionId: "b" }, ["Allow", "Deny"]);
+
+  assert.equal(cards.opened(helper, "a", records[0], question), "silent");
+  await tick();
+  assert.equal(told.length, 0, "the supervisor reads b without a card, yet may not approve following it");
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0].sessionId, "boss");
+  assert.throws(() => cards.answerAsSupervisor("boss", "transcript_access_9", ["Allow"]), /The user decides this one/);
+  assert.ok(helper.pendingQuestion("transcript_access_9"));
+  assert.equal(cards.answerAsUser(shown[0].questionId, { [shown[0].questions[0].question]: "Deny" }), true);
+  assert.equal(await answer, "Deny");
 });

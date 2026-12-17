@@ -55,7 +55,7 @@ import type {
 import type { ComputersToolExecutor } from "./computers-tool";
 import { delegationsForChild } from "./delegated-agent-store";
 import {
-  allowTranscriptRead, allowTranscriptSearch, sessionLabel, transcriptAccessGrants, TRANSCRIPT_ACCESS_DENIED,
+  allowTranscriptRead, allowTranscriptSearch, searchDetail, sessionLabel, transcriptAccessGrants, TRANSCRIPT_ACCESS_DENIED,
   type TranscriptAccessChoice, type TranscriptAccessRequest,
 } from "./transcript-access";
 import {
@@ -1714,7 +1714,7 @@ export async function handleRememberTool(
           archived: source.archived,
         })
         : await allowTranscriptSearch(access, caller,
-          `Search: ${args.query}\nRoles: ${(args.roles?.length ? args.roles : ["user", "assistant"]).join(", ")}`);
+          searchDetail(args.query ?? "", args.roles?.length ? args.roles : ["user", "assistant"]));
       if (!allowed) return denied;
       if (ctx.getSessionId() !== sessionId) throw new Error("Session changed while awaiting approval; request access again");
       if (args.action === "search_all") {

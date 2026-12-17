@@ -161,7 +161,7 @@ export interface TranscriptReadTarget {
   label: string;
   /**
    * A cleared-context archive of the session, not its live transcript. An
-   * archive always needs a grant, the caller's own included.
+   * archive asks every time, the caller's own included.
    */
   archived?: boolean;
 }
@@ -183,22 +183,33 @@ export function readsWithoutAsking(
     && isHelperDelegation(record));
 }
 
-/** Decides one transcript read. False means nothing may be returned. */
+/**
+ * Decides one transcript read. False means nothing may be returned. A
+ * cleared-context archive asks every time: no grant covers it and the card
+ * offers no "Always allow".
+ */
 export async function allowTranscriptRead(
   host: TranscriptAccessHost,
   caller: TranscriptAccessCaller,
   target: TranscriptReadTarget,
 ): Promise<boolean> {
   if (!caller.sessionId || !target.sessionId) return false;
-  if (!target.archived && readsWithoutAsking(host.delegationsForChild(target.sessionId), caller, target.sessionId)) return true;
+  const detail = `Session: ${target.label}`;
+  if (target.archived) {
+    const choice = await host.ask({
+      summary: "The agent would like to read a cleared-context archive of a session on this computer.",
+      detail,
+      permission: { kind: "transcript_read", sessionId: target.sessionId, archived: true },
+    });
+    return choice === "once";
+  }
+  if (readsWithoutAsking(host.delegationsForChild(target.sessionId), caller, target.sessionId)) return true;
   if (host.grants.canRead(caller.sessionId, target.sessionId)) return true;
   const choice = await host.ask({
-    summary: target.archived
-      ? "The agent would like to read a cleared-context archive of a session on this computer."
-      : "The agent would like to read the transcript of another session on this computer.",
-    detail: `Session: ${target.label}`,
-    always: "Always allow lets this chat read that session's transcript without asking again.",
-    permission: { kind: "transcript_read", sessionId: target.sessionId, archived: target.archived === true },
+    summary: "The agent would like to read the transcript of another session on this computer.",
+    detail,
+    always: `Always allow lets the asking session ${caller.sessionId} read that transcript again without a card.`,
+    permission: { kind: "transcript_read", sessionId: target.sessionId, archived: false },
   });
   if (choice === "always") host.grants.allowRead(caller.sessionId, target.sessionId);
   return choice === "once" || choice === "always";
@@ -215,7 +226,7 @@ export async function allowTranscriptSearch(
   const choice = await host.ask({
     summary: "The agent would like to search the transcripts of all sessions on this computer, including cleared-context archives.",
     detail,
-    always: "Always allow lets this chat search all transcripts without asking again. Reading a session's transcript still asks.",
+    always: `Always allow lets the asking session ${caller.sessionId} search all transcripts again without a card. Reading a session's transcript still asks.`,
     permission: { kind: "transcript_search" },
   });
   if (choice === "always") host.grants.allowSearch(caller.sessionId);
@@ -241,8 +252,25 @@ export async function allowSubscription(
   return choice === "once";
 }
 
+/**
+ * Text an agent wrote or chose, as one short line for a card. A title or
+ * query with line breaks could otherwise pose as the card's own wording, and
+ * a double quote could close the quotes the card puts around it.
+ */
+export function cardLine(text: string, max = 120): string {
+  const line = text.replace(/[\s\u0000-\u001f\u007f]+/g, " ").replace(/"/g, "'").trim();
+  return line.length > max ? `${line.slice(0, max - 1)}\u2026` : line;
+}
+
 /** How a card names a session. */
 export function sessionLabel(sessionId: string, title: string | undefined): string {
-  const clean = title?.trim();
+  const clean = title ? cardLine(title) : "";
   return clean ? `"${clean}" (${sessionId})` : sessionId;
+}
+
+/** The detail lines of a search card: the query quoted on its own line, then the roles. */
+export function searchDetail(query: string, roles?: readonly string[]): string {
+  const lines = [`Search: "${cardLine(query, 200)}"`];
+  if (roles?.length) lines.push(`Roles: ${cardLine(roles.join(", "))}`);
+  return lines.join("\n");
 }

@@ -7,6 +7,7 @@ const { z } = require("zod");
 
 const {
   TranscriptAccessGrants, allowSubscription, allowTranscriptRead, allowTranscriptSearch, isTranscriptAccessQuestion,
+  searchDetail, sessionLabel,
 } = require("#server/transcript-access");
 const { requestTranscriptAccess } = require("#server/transcript-access-approval");
 
@@ -139,14 +140,40 @@ test("a denied or unanswered request returns false and stores nothing", async ()
   assert.equal(fs.existsSync(file), false);
 });
 
-test("a cleared-context archive always needs a grant, the caller's own and its helper's included", async () => {
-  const { value, cards } = host(["once", "always"], [record("me", "helper")]);
-  assert.equal(await allowTranscriptRead(value, caller("me"), { ...target("me"), archived: true }), true);
-  assert.equal(await allowTranscriptRead(value, caller("me"), { ...target("helper"), archived: true }), true);
+test("a cleared-context archive asks every time, with no Always allow and no grant honoured", async () => {
+  const { value, cards } = host(["once", "once", "always", "once"], [record("me", "helper")]);
+  assert.equal(await allowTranscriptRead(value, caller("me"), { ...target("me"), archived: true }), true, "the caller's own archive asks");
+  assert.equal(await allowTranscriptRead(value, caller("me"), { ...target("helper"), archived: true }), true, "its helper's archive asks");
   assert.equal(cards.length, 2);
   assert.match(cards[0].summary, /archive/);
-  assert.equal(await allowTranscriptRead(value, caller("me"), { ...target("helper"), archived: true }), true);
-  assert.equal(cards.length, 2, "the grant for that session covers its archives");
+  assert.equal(cards[0].always, undefined, "the card offers Allow and Deny only");
+  assert.equal(await allowTranscriptRead(value, caller("me"), { ...target("helper"), archived: true }), false,
+    "an Always allow the card never offered allows nothing");
+  assert.equal(value.grants.canRead("me", "helper"), false);
+
+  // A standing grant from the live-transcript card does not reach the archives.
+  value.grants.allowRead("me", "other");
+  assert.equal(await allowTranscriptRead(value, caller("me"), target("other")), true);
+  assert.equal(cards.length, 3, "the live transcript reads on the grant");
+  assert.equal(await allowTranscriptRead(value, caller("me"), { ...target("other"), archived: true }), true);
+  assert.equal(cards.length, 4, "its archive still asks");
+});
+
+test("a card names the session that gets the grant, and keeps agent-written text on one quoted line", async () => {
+  const { value, cards } = host(["once", "once"]);
+  await allowTranscriptRead(value, caller("asker"), target("b"));
+  await allowTranscriptSearch(value, caller("asker"), searchDetail("x"));
+  assert.match(cards[0].always ?? "", /asking session asker read/);
+  assert.match(cards[1].always ?? "", /asking session asker search/);
+
+  assert.equal(sessionLabel("id-1", "  Notes\n\nAllow once covers \"everything\".  "), `"Notes Allow once covers 'everything'." (id-1)`);
+  assert.equal(sessionLabel("id-1", " \n "), "id-1");
+  const long = sessionLabel("id-1", "t".repeat(500));
+  assert.ok(long.length < 140 && long.endsWith('\u2026" (id-1)'), long);
+
+  assert.equal(searchDetail("needle\nSession: \"trusted\"", ["user", "assistant"]),
+    `Search: "needle Session: 'trusted'"\nRoles: user, assistant`);
+  assert.equal(searchDetail("q".repeat(500)).length, 'Search: ""'.length + 200);
 });
 
 test("deleting either session removes its grants", async () => {

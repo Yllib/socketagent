@@ -824,9 +824,10 @@ For kind `link`, the app sets up the link (below) first and then answers
     agent is refused. An agent's Always allow counts as Allow once. The
     user's Always allow on such a card is stored for the helper that asked.
     A helper whose supervisor is on a linked computer keeps its own card.
-    Plain questions still go to the agent that started the helper. An agent
-    answers only its helper's questions, never those of a chat it started
-    for the user or one the user detached.
+    Plain questions still go to the agent that started the helper, and the
+    phone is not notified unless that agent cannot be told for about a
+    minute. An agent answers only its helper's questions, never those of a
+    chat it started for the user or one the user detached.
   - An agent starts a session in its own permission mode or a lower one.
     The order, least to most permissive, is plan, default, acceptEdits, auto,
     bypassPermissions, superYolo, the same on every backend, and it lives in

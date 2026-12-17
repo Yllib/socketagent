@@ -2812,6 +2812,8 @@ async function runDelegatedSupervisorReport(
 
 const reportedDelegatedQuestions = new Map<string, QuestionNotice>();
 const DELEGATED_QUESTION_RETRY_MS = 15_000;
+/** Failed tries to tell the supervisor before the phone is notified: about a minute. */
+const DELEGATED_QUESTION_NOTIFY_AFTER = 4;
 
 /** A session's backend and permission mode, live when it is running and stored otherwise. */
 function sessionPermissionMode(sessionId: string): { backend: Backend; mode: string | null | undefined } | undefined {
@@ -2866,7 +2868,8 @@ function sessionCardTitle(sessionId: string): string {
 /**
  * Called as a session sends a card. A helper's plain question continues the
  * agent that started it, which answers with action=answer, and retries while
- * the question is still open and that agent can't take it. A helper's
+ * the question is still open and that agent can't take it. The phone stays
+ * quiet for it unless that agent can't be told for about a minute. A helper's
  * permission card goes to whoever holds that permission: see
  * HelperPermissionCards. Returns whether the phone hears about this card.
  */
@@ -2889,8 +2892,9 @@ function reportDelegatedQuestion(child: Session, question: QuestionServerMessage
     console.log(`[DelegatedAgent] Permission card ${question.questionId} of ${childSessionId}: ${notice === "silent" ? "routed above the helper" : "stays with the helper"}`);
     return notice;
   }
-  reportedDelegatedQuestions.set(question.questionId, "notify");
+  reportedDelegatedQuestions.set(question.questionId, "silent");
   const text = delegatedQuestionPrompt(record, question);
+  let failures = 0;
   const attempt = (): void => {
     // The child may have been answered in the app before this runs.
     if (!child.pendingQuestion(question.questionId)) return;
@@ -2898,12 +2902,16 @@ function reportDelegatedQuestion(child: Session, question: QuestionServerMessage
       .then(() => console.log(`[DelegatedAgent] Question ${question.questionId} sent to supervisor ${record.supervisorSessionId}`))
       .catch((error: unknown) => {
         console.warn(`[DelegatedAgent] Question ${question.questionId} not delivered yet: ${errorMessage(error) || error}`);
-        if (child.pendingQuestion(question.questionId)) setTimeout(attempt, DELEGATED_QUESTION_RETRY_MS);
+        if (!child.pendingQuestion(question.questionId)) return;
+        failures += 1;
+        // Nobody is deciding it, so the user hears about the helper's card after all.
+        if (failures === DELEGATED_QUESTION_NOTIFY_AFTER) maybeSendAgentAttentionPush(question, sessionCardTitle(childSessionId));
+        setTimeout(attempt, DELEGATED_QUESTION_RETRY_MS);
       });
   };
   // AskUserQuestion sends its card before it registers the wait, so look a tick later.
   setImmediate(attempt);
-  return "notify";
+  return "silent";
 }
 
 /** Shared continuation route for delegated work, linked schedules and secure input outcomes. */

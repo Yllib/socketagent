@@ -171,4 +171,6 @@ action for Claude or Codex.
 
 ## License
 
-Server: MIT
+The server is MIT licensed.
+
+The app is source-available under the [PolyForm Shield License 1.0.0](https://polyformproject.org/licenses/shield/1.0.0). You can read it, build it and run your own build. You cannot use it to provide a competing product.

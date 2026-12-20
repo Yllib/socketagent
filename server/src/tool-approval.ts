@@ -28,3 +28,16 @@ export function toolApprovalMarkdown(toolName: string, input: Record<string, unk
   }
   return lines.join("\n\n");
 }
+
+/**
+ * Claude Code's dangerous-rm warning sometimes names a safe rewrite, such as
+ * `"${R:?}/${d:?}"` for a path built from variables that may be empty. For that
+ * kind of reason this returns what to tell the agent in place of asking the
+ * user. Any other reason returns undefined and gets an approval card.
+ */
+export function rmRewriteRefusal(reason: string | undefined): string | undefined {
+  const why = reason?.trim();
+  if (!why?.startsWith("Dangerous rm operation") || !why.includes("(rewrite it as ")) return undefined;
+  return `This command did not run and the user was not asked. ${why}. Run the rewritten form instead. `
+    + "Sending this exact command again asks the user to approve it.";
+}

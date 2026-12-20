@@ -18,7 +18,7 @@ import {
 } from "./interactive-answer";
 import { prepareCodexMcpElicitation, resolveCodexMcpElicitation } from "./codex-elicitation";
 import { bashCapturePath, removeBashCapture, unwrapBashCapture, wrapBashForCapture } from "./bash-capture";
-import { toolApprovalMarkdown } from "./tool-approval";
+import { rmRewriteRefusal, toolApprovalMarkdown } from "./tool-approval";
 import { saveFullOutput } from "./full-output-store";
 import { ClaudeMemoryWatcher, claudeMemoryDir } from "./claude-memory";
 import * as crypto from "crypto";
@@ -883,6 +883,8 @@ export class ClaudeSession {
   }
   /** Open cards Claude is blocked on that a chat message can answer instead. */
   private _replyableQuestionIds = new Set<string>();
+  /** rm commands already sent back for a rewrite. A repeat of one gets a card. */
+  private _rmRewriteRefusals = new Set<string>();
   /** The chat message that answered each of those cards, until its wait returns. */
   private _questionReplies = new Map<string, string>();
   /** Set before the first turn; stored on the record that turn creates. */
@@ -2707,17 +2709,25 @@ export class ClaudeSession {
   private async _requestClaudeToolApproval(toolName: string, input: Record<string, unknown>, signal?: AbortSignal, reason?: string) {
     if (signal?.aborted) return { behavior: "deny" as const, message: "Request cancelled" };
     // Reaching canUseTool means the SDK requires a decision, including explicit
-    // ask rules and Claude Code's own safety checks in bypass mode. Only super
-    // yolo answers those itself; every other mode asks the user.
+    // ask rules and Claude Code's own safety checks in bypass mode. Super yolo
+    // answers those itself. Every other mode asks the user, except for an rm
+    // warning the agent can fix on its own (below).
     if (this.permissionMode === "superYolo") {
       console.log(`[SuperYolo] Allowed ${toolName} without asking${reason ? `: ${reason}` : ""}`);
       return { behavior: "allow" as const, updatedInput: input };
     }
-    const questionId = createInteractiveRequestId("approval");
     // The hook already rewrote a Bash command for capture; show the one the agent wrote.
-    const shown = toolName === "Bash" && typeof input.command === "string"
-      ? { ...input, command: unwrapBashCapture(input.command) }
-      : input;
+    const command = toolName === "Bash" && typeof input.command === "string" ? unwrapBashCapture(input.command) : undefined;
+    // When Claude Code's rm warning names a safe rewrite, the agent gets the
+    // warning back and fixes the command. The user is asked only if it insists.
+    const refusal = command === undefined ? undefined : rmRewriteRefusal(reason);
+    if (command !== undefined && refusal && !this._rmRewriteRefusals.has(command)) {
+      this._rmRewriteRefusals.add(command);
+      console.log(`[Tool approval] Sent rm back for a rewrite without asking: ${reason}`);
+      return { behavior: "deny" as const, message: refusal };
+    }
+    const questionId = createInteractiveRequestId("approval");
+    const shown = command === undefined ? input : { ...input, command };
     const question = toolApprovalMarkdown(toolName, shown, reason);
     const message: QuestionServerMessage = {
       type: "question", questionId, sessionId: this.sessionId || "",

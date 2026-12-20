@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 
-const { toolApprovalMarkdown } = require("#server/tool-approval");
+const { rmRewriteRefusal, toolApprovalMarkdown } = require("#server/tool-approval");
 
 test("a Bash approval leads with the description and shows the command as code", () => {
   const text = toolApprovalMarkdown("Bash", { command: "rm -f \"$log/x\"", description: "Clear the log" }, "Dangerous rm");
@@ -16,4 +16,21 @@ test("a command holding a fence gets a longer one", () => {
 test("other tools show their input as JSON", () => {
   const text = toolApprovalMarkdown("Write", { file_path: "/tmp/a", content: "hi" });
   assert.equal(text, "**Allow Write?**\n\n```json\n{\n  \"file_path\": \"/tmp/a\",\n  \"content\": \"hi\"\n}\n```");
+});
+
+test("an rm warning that names a rewrite goes back to the agent", () => {
+  const reason = 'Dangerous rm operation on possibly-empty variable path: "$R/$d" in `rm -rf "$R/$d"` '
+    + '(rewrite it as "${R:?}/${d:?}" or use a literal path)';
+  const refusal = rmRewriteRefusal(reason);
+  assert.match(refusal, /^This command did not run and the user was not asked\./);
+  assert.ok(refusal.includes('rewrite it as "${R:?}/${d:?}"'));
+});
+
+test("warnings without a rewrite still ask the user", () => {
+  assert.equal(rmRewriteRefusal(undefined), undefined);
+  assert.equal(rmRewriteRefusal("This shell -c script runs rm and could not be checked"), undefined);
+  assert.equal(
+    rmRewriteRefusal("Dangerous rm operation on './*': Claude Code can't follow the directory changes in this command, so it can't tell what that would remove"),
+    undefined,
+  );
 });

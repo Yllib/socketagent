@@ -19,7 +19,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const rmInput = { command: "rm -rf /tmp/example/after/*" };
 const rmReason = "Dangerous rm operation on statically-unresolvable target: /tmp/example/after/*";
 
-test("super yolo allows an SDK escalation without a card; other modes still ask", async () => {
+test("super yolo allows an SDK escalation without a card; other modes send an rm back once, then ask", async () => {
   const { value, sent } = session();
   await value.setPermissionMode("superYolo");
   assert.equal(value.permissionMode, "superYolo");
@@ -31,10 +31,14 @@ test("super yolo allows an SDK escalation without a card; other modes still ask"
   for (const mode of ["bypassPermissions", "default", "acceptEdits", "plan"]) {
     const asking = session();
     await asking.value.setPermissionMode(mode);
+    const first = await asking.value._requestClaudeToolApproval("Bash", rmInput, undefined, rmReason);
+    assert.equal(first.behavior, "deny");
+    assert.match(first.message, /the user was not asked/);
+    assert.equal(asking.sent.filter(message => message.type === "question").length, 0, `${mode} sends no card the first time`);
     const waiting = asking.value._requestClaudeToolApproval("Bash", rmInput, undefined, rmReason);
     await tick();
     const question = asking.sent.find(message => message.type === "question");
-    assert.ok(question, `${mode} sends a tool approval card`);
+    assert.ok(question, `${mode} sends a tool approval card for the repeat`);
     asking.value.resolveQuestion(question.questionId, { [question.questions[0].question]: "Approve" });
     assert.equal((await waiting).behavior, "allow");
   }
@@ -61,6 +65,8 @@ test("super yolo runs the SDK in bypassPermissions and shows through a plan excu
 test("switching to super yolo approves the tool card already waiting on the phone", async () => {
   const { value, sent } = session();
   await value.setPermissionMode("bypassPermissions");
+  // The first try goes back to the agent; the repeat is the one that waits on a card.
+  await value._requestClaudeToolApproval("Bash", rmInput, undefined, rmReason);
   const waiting = value._requestClaudeToolApproval("Bash", rmInput, undefined, rmReason);
   await tick();
   const question = sent.find(message => message.type === "question");

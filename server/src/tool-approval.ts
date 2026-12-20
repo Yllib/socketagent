@@ -29,15 +29,22 @@ export function toolApprovalMarkdown(toolName: string, input: Record<string, unk
   return lines.join("\n\n");
 }
 
+/** Claude Code's warnings about an rm it could not prove safe. */
+const RM_WARNINGS = [/^Dangerous rm operation\b/, /can't rule out a dangerous removal/, /runs rm and could not be checked/];
+
 /**
- * Claude Code's dangerous-rm warning sometimes names a safe rewrite, such as
- * `"${R:?}/${d:?}"` for a path built from variables that may be empty. For that
- * kind of reason this returns what to tell the agent in place of asking the
- * user. Any other reason returns undefined and gets an approval card.
+ * What to tell the agent when Claude Code flags an rm, in place of asking the
+ * user. Some warnings name a safe rewrite, such as `"${R:?}/${d:?}"` for a path
+ * built from variables that may be empty; the rest get general advice. A reason
+ * that is not an rm warning returns undefined and gets an approval card.
  */
 export function rmRewriteRefusal(reason: string | undefined): string | undefined {
-  const why = reason?.trim();
-  if (!why?.startsWith("Dangerous rm operation") || !why.includes("(rewrite it as ")) return undefined;
-  return `This command did not run and the user was not asked. ${why}. Run the rewritten form instead. `
+  const why = reason?.trim().replace(/\.$/, "");
+  if (!why || !RM_WARNINGS.some((warning) => warning.test(why))) return undefined;
+  const fix = why.includes("(rewrite it as ")
+    ? "Run the rewritten form instead."
+    : "Rewrite it so the removal can be checked: literal absolute paths, no variables, no cd before the rm, "
+      + "no rm inside a shell -c script, and one plain rm per command.";
+  return `This command did not run and the user was not asked. ${why}. ${fix} `
     + "Sending this exact command again asks the user to approve it.";
 }

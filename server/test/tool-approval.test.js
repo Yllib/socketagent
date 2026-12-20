@@ -26,11 +26,22 @@ test("an rm warning that names a rewrite goes back to the agent", () => {
   assert.ok(refusal.includes('rewrite it as "${R:?}/${d:?}"'));
 });
 
-test("warnings without a rewrite still ask the user", () => {
+test("an rm warning without a rewrite goes back with general advice", () => {
+  const reasons = [
+    "Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal. "
+      + "Read the command, and don't go ahead if you can't tell what it does.",
+    "This shell -c script runs rm and could not be checked",
+    "Dangerous rm operation on './*': Claude Code can't follow the directory changes in this command, so it can't tell what that would remove",
+  ];
+  for (const reason of reasons) {
+    const refusal = rmRewriteRefusal(reason);
+    assert.ok(refusal.includes(reason.replace(/\.$/, "")), reason);
+    assert.match(refusal, /literal absolute paths/);
+    assert.doesNotMatch(refusal, /\.\./);
+  }
+});
+
+test("reasons that are not rm warnings still ask the user", () => {
   assert.equal(rmRewriteRefusal(undefined), undefined);
-  assert.equal(rmRewriteRefusal("This shell -c script runs rm and could not be checked"), undefined);
-  assert.equal(
-    rmRewriteRefusal("Dangerous rm operation on './*': Claude Code can't follow the directory changes in this command, so it can't tell what that would remove"),
-    undefined,
-  );
+  assert.equal(rmRewriteRefusal("Permission rule requires asking for Bash(git push:*)"), undefined);
 });

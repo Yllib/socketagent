@@ -2718,8 +2718,8 @@ export class ClaudeSession {
     }
     // The hook already rewrote a Bash command for capture; show the one the agent wrote.
     const command = toolName === "Bash" && typeof input.command === "string" ? unwrapBashCapture(input.command) : undefined;
-    // When Claude Code's rm warning names a safe rewrite, the agent gets the
-    // warning back and fixes the command. The user is asked only if it insists.
+    // An rm that Claude Code flags goes back to the agent with the warning, to
+    // be rewritten. The user is asked only when the agent sends it again.
     const refusal = command === undefined ? undefined : rmRewriteRefusal(reason);
     if (command !== undefined && refusal && !this._rmRewriteRefusals.has(command)) {
       this._rmRewriteRefusals.add(command);

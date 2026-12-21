@@ -14,8 +14,16 @@ if [[ "${1:-}" == "--release-checks" ]]; then
   CHECKS=''
   shift
 fi
+# --profile builds a profile-mode app for measuring performance. It stays in
+# the build host's build folder and is never packaged or installed.
+PROFILE=0
+if [[ "${1:-}" == "--profile" ]]; then
+  PROFILE=1
+  CHECKS='-SkipChecks -Profiling'
+  shift
+fi
 if [[ $# -gt 0 ]]; then
-  echo 'Usage: ./build-app.sh --windows [--release-checks] (local test package; no publishing)' >&2
+  echo 'Usage: ./build-app.sh --windows [--release-checks | --profile] (local test package; no publishing)' >&2
   exit 1
 fi
 "$ROOT/check-flutter-version.sh" "$HOST" 'C:/Users/billy/Downloads/flutter/flutter/bin/flutter.bat'
@@ -25,6 +33,10 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -Comman
 tar cf - -C "$APP_DIR" --exclude='.git' --exclude='build' --exclude='.dart_tool' --exclude='.flutter-plugins-dependencies' --exclude='windows/flutter/ephemeral' --exclude='android' --exclude='play-store' . |
   ssh "$HOST" "tar xf - -C $REMOTE_DIR"
 ssh "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File $REMOTE_DIR/scripts/build-windows.ps1 $CHECKS"
+if [[ $PROFILE == 1 ]]; then
+  echo "Profile build: $REMOTE_DIR/build/windows/x64/runner/Profile/socketagent.exe on $HOST"
+  exit 0
+fi
 mkdir -p "$APP_DIR/build/windows/packages"
 scp "$HOST:$REMOTE_DIR/build/windows/packages/SocketAgent-windows-x64.zip" "$APP_DIR/build/windows/packages/"
 echo "Windows app package: $APP_DIR/build/windows/packages/SocketAgent-windows-x64.zip"

@@ -13681,9 +13681,11 @@ let lastAutoUpdateError: string | null = null;
 let autoUpdateInProgress = false;
 const AUTO_UPDATE_ALLOWED_SIGNERS_FILE = path.join(GIT_ROOT, ".github", "allowed_signers");
 const MANAGED_BACKENDS_UPDATE_STATE_FILE = path.join(GIT_ROOT, ".last-managed-backends-update-hash");
+// How often to ask npm for a newer Claude or Codex CLI. Hourly, so a model
+// released today reaches the picker the same day; an hour is also the floor.
 const MANAGED_BACKENDS_UPDATE_INTERVAL_MS = Math.max(
   60 * 60 * 1000,
-  Number(process.env.SOCKETAGENT_MANAGED_BACKEND_CHECK_INTERVAL_MS) || 6 * 60 * 60 * 1000,
+  Number(process.env.SOCKETAGENT_MANAGED_BACKEND_CHECK_INTERVAL_MS) || 0,
 );
 
 function gitOutput(args: string[], options: { timeout?: number } = {}): string {
@@ -14775,9 +14777,13 @@ if (process.platform === "linux" && codexLinuxSandboxAutoRepairEnabled()) {
 // reporting it. SOCKETAGENT_AUTO_UPDATE_MANAGED_BACKENDS is the only control.
 if (managedBackendAutoUpdateEnabled()) {
   void ensureManagedBackendsCurrent("startup");
+  // The tick only reads when the last check ran, so it is cheap. It must be
+  // shorter than the interval: a check stamps its time a moment after the
+  // tick that started it, so an hourly tick would find an hourly check not
+  // yet due and run it every two hours.
   const managedBackendUpdateTimer = setInterval(
     () => void ensureManagedBackendsCurrent("periodic"),
-    Math.min(MANAGED_BACKENDS_UPDATE_INTERVAL_MS, 60 * 60 * 1000),
+    5 * 60 * 1000,
   );
   managedBackendUpdateTimer.unref();
 } else {

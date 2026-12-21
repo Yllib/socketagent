@@ -2,6 +2,10 @@
  * Sends the first cumulative stream snapshot immediately, then keeps only the
  * newest snapshot during each short cadence window. Final snapshots bypass
  * this helper and discard any older pending revision.
+ *
+ * The default sends 10 snapshots a second. The app redraws the growing reply
+ * on each one, so a faster cadence costs it CPU for text nobody reads that
+ * fast.
  */
 export class LatestSnapshotDispatcher<T> {
   private states = new Map<string, {
@@ -12,7 +16,7 @@ export class LatestSnapshotDispatcher<T> {
 
   constructor(
     private readonly dispatch: (message: T) => void,
-    private readonly intervalMs = 40,
+    private readonly intervalMs = 100,
   ) {}
 
   push(key: string, message: T): void {

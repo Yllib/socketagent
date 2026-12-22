@@ -1220,6 +1220,32 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "switch_backend"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "backend": {
+              "$ref": "#/definitions/Backend"
+            },
+            "model": {
+              "type": "string"
+            },
+            "commandId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "backend",
+            "sessionId",
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "delete_session"
             },
             "sessionId": {

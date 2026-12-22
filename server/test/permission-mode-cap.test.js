@@ -2,7 +2,8 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 
 const {
-  PERMISSION_MODES, backendHasPermissionMode, capAgentStartMode, isMorePermissive, startPermissionMode,
+  PERMISSION_MODES, backendHasPermissionMode, capAgentStartMode, isMorePermissive, permissionModeOn,
+  startPermissionMode,
 } = require("#server/permission-mode-cap");
 
 /** @typedef {import("#server/protocol").Backend} Backend */
@@ -109,4 +110,29 @@ test("helpers, chats for the user and starts on a linked computer share one cap"
   assert.equal(capAgentStartMode(start, "acceptEdits", "claude", "desk").permissionMode, "default");
   assert.equal(capAgentStartMode({ ...start, backend: "claude" }, "acceptEdits", "codex", "desk").permissionMode, "acceptEdits");
   assert.throws(() => capAgentStartMode({ ...start, permissionMode: "superYolo" }, "default", "claude", "desk"), /may use default at most/);
+});
+
+test("a chat that moves to another harness never lands in a looser mode", () => {
+  assert.equal(permissionModeOn("codex", "claude", "auto"), "default", "Codex has no auto or acceptEdits");
+  assert.equal(permissionModeOn("codex", "claude", "acceptEdits"), "default");
+  assert.equal(permissionModeOn("claude", "codex", "default"), "default");
+  assert.equal(permissionModeOn("gemini", "claude", "auto"), "acceptEdits");
+  assert.equal(permissionModeOn("codex", "claude", "superYolo"), "superYolo");
+  assert.equal(permissionModeOn("claude", "gemini", "plan"), "plan");
+  // An unknown mode means the chat ran in the default of the harness it leaves.
+  assert.equal(permissionModeOn("claude", "gemini", undefined), "default");
+  assert.equal(permissionModeOn("gemini", "claude", undefined), "bypassPermissions");
+
+  /** @type {Backend[]} */
+  const backends = ["claude", "codex", "gemini"];
+  for (const from of backends) {
+    for (const to of backends) {
+      for (const mode of PERMISSION_MODES) {
+        if (!backendHasPermissionMode(from, mode)) continue;
+        const landed = permissionModeOn(to, from, mode);
+        assert.ok(backendHasPermissionMode(to, landed), `${to} has ${landed}`);
+        assert.ok(!isMorePermissive(landed, mode), `${from} ${mode} to ${to} gave ${landed}`);
+      }
+    }
+  }
 });

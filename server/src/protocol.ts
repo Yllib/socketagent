@@ -875,6 +875,20 @@ export interface SetCodexCollaborationModeMessage {
   sessionId?: string;
 }
 
+/**
+ * Moves a chat to another harness between turns. The chat keeps its ID,
+ * history and tasks; its next prompt starts a fresh thread on [backend] that
+ * opens with a handoff of the conversation so far. The answer is
+ * `backend_switched`, or `backend_switch_failed` with a message.
+ */
+export interface SwitchBackendMessage {
+  type: "switch_backend";
+  sessionId: string;
+  backend: Backend;
+  /** A model of the new harness to start on. Without it the harness's default. */
+  model?: string;
+}
+
 export interface ArchiveSessionMessage {
   type: "archive_session";
   sessionId: string;
@@ -1751,6 +1765,7 @@ export type ClientMessage = { commandId?: string } & (
   | BackendInstallCancelMessage
   | CodexCollaborationModesMessage
   | SetCodexCollaborationModeMessage
+  | SwitchBackendMessage
   | DeleteSessionMessage
   | MakeSessionPermanentMessage
   | DetachSessionMessage
@@ -2691,6 +2706,10 @@ export interface ServerCapabilitiesMessage {
   issues?: ComputerIssue[];
   /** The app can list, read and save the backend config files in BackendConfigFile. */
   backendConfig?: {
+    version: number;
+  };
+  /** The computer handles switch_backend: a chat can move to another harness between turns. */
+  backendSwitch?: {
     version: number;
   };
   /** The computer speaks transport v2. Sent on every path. */

@@ -64,6 +64,18 @@ export function isMorePermissive(mode: PermissionModeName, other: PermissionMode
   return PERMISSION_MODES.indexOf(mode) > PERMISSION_MODES.indexOf(other);
 }
 
+/**
+ * The mode a chat keeps when it moves to [backend]: its own, or the nearest
+ * one below it that the backend has, so a move never loosens it. [mode] is
+ * the mode it had on [from]; when none was recorded it had that backend's
+ * default.
+ */
+export function permissionModeOn(backend: Backend, from: Backend, mode: string | null | undefined): PermissionModeName {
+  const had: PermissionModeName = isPermissionMode(mode) ? mode : BACKEND_DEFAULT_MODE[from];
+  // Never empty: every backend has plan, and nothing ranks below it.
+  return BACKEND_MODES[backend].filter((candidate) => !isMorePermissive(candidate, had)).pop() ?? "plan";
+}
+
 export interface StartPermissionModeRequest {
   /**
    * The calling session's live mode, read on the server from the session and

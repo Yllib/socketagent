@@ -75,7 +75,7 @@ import {
 } from "./protocol";
 import { encodeBinaryBrowserFrame } from "./browser-frame-wire";
 import { BINARY_FILE_DOWNLOAD_VERSION, BinaryFileDownloadChunkMetadata, fileTransferVersion, resolveFileResumeOffset } from "./file-transfer-wire";
-import { onInlineImagesSaved } from "./session-store";
+import { archiveCodexRollout, getStoredHistoryTail, onInlineImagesSaved } from "./session-store";
 import { inlineImageStore } from "./inline-image-store";
 import { isSendFileDeliveryPath, startSendFilePruning } from "./send-file-store";
 import { SocketAgentPlugin, PluginContext, SessionContext } from "./plugin-api";
@@ -187,6 +187,7 @@ import {
   exportSessionTransfer,
   importSessionTransfer,
   isSessionTransferPath,
+  switchedSession,
 } from "./session-transfer";
 import type {
   AgentSessionToolArgs,
@@ -219,7 +220,8 @@ import {
 import {
   BUBBLED_PERMISSION_PREFIX, HelperPermissionCards, isBubbledPermissionQuestion, supervisorHoldsPermission, USER_DECIDES,
 } from "./helper-permissions";
-import { capAgentStartMode } from "./permission-mode-cap";
+import { backendHasPermissionMode, capAgentStartMode } from "./permission-mode-cap";
+import { HANDOFF_TAIL_ENTRIES, buildSessionHandoffContext } from "./session-handoff";
 import { createInteractiveRequestId } from "./interactive-request-id";
 import type { QuestionNotice } from "./interactive-answer";
 import { resolveDelegationSupervisorSessionId } from "./delegation-lineage";
@@ -232,6 +234,7 @@ import { findUntrackedDelegatedRestartContinuation } from "./delegated-agent-res
 import { answersForQuestion, delegatedQuestionPrompt } from "./delegated-agent-question";
 import {
   buildSessionMemoryContinuityContext,
+  sessionMemoryLines,
   deleteSessionMemoryEntry,
   getSessionMemoryListSummary,
   getSessionMemoryState,
@@ -1778,6 +1781,7 @@ function serverCapabilitiesPayload(
     backendHealth: settings.backendHealth,
     issues: settings.issues,
     backendConfig: { version: 1 },
+    backendSwitch: { version: 1 },
     transport: { version: 2 },
     deviceAuth: { version: 1, mode: deviceRegistry.mode },
     // Registering a pass key needs a channel that proved the sender's key.
@@ -2577,7 +2581,7 @@ function reportWatchedTurn(sessionId: string, startedAt: string, outcome: "compl
  */
 async function runAutomatedTurn(session: Session, sessionId: string, text: string): Promise<void> {
   const startedAt = new Date().toISOString();
-  await session.runQuery(text, sessionId);
+  await session.runQuery(text, threadToResume(session, sessionId));
   if (!shuttingDown) reportWatchedTurn(session.getSessionId() || sessionId, startedAt, "completed");
 }
 
@@ -3217,7 +3221,7 @@ async function launchDelegatedAgentTurn(
   updateDelegatedAgent(record.delegationId, { status: "running" });
 
   let launchFailure: Error | null = null;
-  const resumeId = record.childSessionId || undefined;
+  const resumeId = threadToResume(child, record.childSessionId || undefined);
   const turnAbortState = turnAbortTracker.begin(child);
   const runPromise = child instanceof CodexSession && supervisorTurn
     ? child.runQueryWithOptions(prompt, resumeId, { parentTurn: supervisorTurn })
@@ -4777,6 +4781,24 @@ function isContextClearedSession(sessionInfo: SessionInfo | undefined, sessionId
   return !!sessionInfo?.contextClearedAt || clearedSessions.has(sessionId);
 }
 
+/**
+ * The native thread a turn of [sessionId] resumes, for every way a turn
+ * starts. A chat whose context was cleared, or that moved here from another
+ * harness, has none: undefined starts a fresh thread that takes over the
+ * chat's ID, opening with the handoff when one is waiting. The in-memory set
+ * covers the current process; contextClearedAt covers a restart between the
+ * clear and the next turn.
+ */
+function threadToResume(session: Session, sessionId: string | undefined): string | undefined {
+  const info = sessionId ? getSession(sessionId) : undefined;
+  if (info?.pendingHandoffContext) session.setPendingTransferContext(info.pendingHandoffContext);
+  if (!sessionId || !isContextClearedSession(info, sessionId)) return sessionId;
+  console.log(`[Clear] Session ${sessionId} was cleared or moved, starting a fresh thread`);
+  clearedSessions.delete(sessionId);
+  session.replacesSessionId = sessionId;
+  return undefined;
+}
+
 async function syncCodexNativeHistory(sessionInfo: SessionInfo): Promise<HistoryEntry[]> {
   if (sessionInfo.backend !== "codex") return [];
   if (isCodexRewinding(sessionInfo.id)) return [];
@@ -4938,9 +4960,16 @@ async function restorePersistedPermissionMode(session: Session, sessionInfo?: Se
     if (mode) await session.setPermissionMode(mode, { recordHistory: false });
     return;
   }
+  if (!(session instanceof ClaudeSession)) return;
+  // A chat that just arrived from another harness starts in the mode it had
+  // there, so the move cannot loosen it.
+  if (sessionInfo.pendingHandoffContext && persisted && backendHasPermissionMode("claude", persisted)) {
+    await session.setPermissionMode(persisted, { recordHistory: false });
+    return;
+  }
   // A Claude session otherwise starts the SDK in bypassPermissions. Super yolo
   // is the one mode the server itself must carry across resume and recovery.
-  if (session instanceof ClaudeSession && persisted === "superYolo") {
+  if (persisted === "superYolo") {
     await session.setPermissionMode("superYolo", { recordHistory: false });
   }
 }
@@ -6669,9 +6698,21 @@ function createConnectionHandler(
           }
         }
 
+        // A chat that switched harness since this connection opened it gets
+        // a session of the new one. A switch drops the live sessions it can
+        // see, but not one another connection still holds.
+        let switchedSessionId: string | undefined;
+        const storedBackend = explicitPromptSessionId ? getSession(explicitPromptSessionId)?.backend : undefined;
+        if (activeSession && storedBackend && !activeSession.isRunning && sessionBackend(activeSession) !== storedBackend) {
+          console.log(`[Prompt] ${explicitPromptSessionId} now runs on ${storedBackend}; replacing the ${sessionBackend(activeSession)} session bound here`);
+          switchedSessionId = explicitPromptSessionId;
+          activeSession = null;
+          activeSessionId = null;
+        }
+
         if (!activeSession) {
           let cwd = getDefaultCwd();
-          const savedResumeId = msg.sessionId;
+          const savedResumeId = msg.sessionId || switchedSessionId;
           if (savedResumeId) {
             const savedSession = getSession(savedResumeId);
             if (savedSession) {
@@ -6765,21 +6806,9 @@ function createConnectionHandler(
           activeSession.getSessionId() ||
           undefined;
 
-        // If context was cleared, don't resume — start fresh. The in-memory
-        // set covers the current process; contextClearedAt covers restarts
-        // between the clear and the user's next prompt.
+        // A cleared or moved chat has no thread to resume.
         const resumeSessionInfo = resumeId ? getSession(resumeId) : undefined;
-        if (resumeSessionInfo?.pendingHandoffContext) {
-          activeSession.setPendingTransferContext(
-            resumeSessionInfo.pendingHandoffContext,
-          );
-        }
-        if (resumeId && isContextClearedSession(resumeSessionInfo, resumeId)) {
-          console.log(`[Clear] Session ${resumeId} was cleared, starting fresh (no resume)`);
-          clearedSessions.delete(resumeId);
-          activeSession.replacesSessionId = resumeId;
-          resumeId = undefined;
-        }
+        resumeId = threadToResume(activeSession, resumeId);
 
         // Claude Code has deleted this transcript, so continue in a new Claude
         // thread seeded from SocketAgent's own history. The visible session
@@ -7123,7 +7152,7 @@ function createConnectionHandler(
             } else {
               // Resume the existing session with the answer context
               attachSessionLifecycleCallbacks(answerSession);
-              answerSession.runQuery(injectedText, sid).then(() => {
+              answerSession.runQuery(injectedText, threadToResume(answerSession, sid)).then(() => {
                 const s = answerSession?.getSessionId();
                 if (s && activeSessions.get(s) === answerSession && !sessionShouldRemainPooled(answerSession)) {
                   activeSessions.delete(s);
@@ -8110,6 +8139,81 @@ function createConnectionHandler(
         break;
       }
 
+      case "switch_backend": {
+        const sid = String(msg.sessionId || "");
+        const to = msg.backend;
+        const refuse = (message: string): void => sendJson({ type: "backend_switch_failed", sessionId: sid, message });
+        if (!getSession(sid)) {
+          refuse("This chat was not found on this computer.");
+          break;
+        }
+        await waitForManagedBackendUpdate();
+        // Each of these shows the app its own sign-in or repair card.
+        if (to === "codex" && await codexUnavailable()) {
+          await sendCodexUnavailable("Codex is not available on this computer", sid);
+          break;
+        }
+        if (to === "gemini" && await geminiUnavailable(sid)) break;
+        // Read after the waits above: a turn may have started during them.
+        const info = getSession(sid);
+        if (!info) {
+          refuse("This chat was not found on this computer.");
+          break;
+        }
+        const from = info.backend || "claude";
+        if (from === to) {
+          refuse(`This chat already runs on ${backendName(to)}.`);
+          break;
+        }
+        if (hasBusyLiveSession(sid)) {
+          refuse("This chat is still working. Wait for it to finish, or stop it, before switching.");
+          break;
+        }
+        const now = new Date().toISOString();
+        const switched = switchedSession(info, to, {
+          handoffContext: buildSessionHandoffContext(
+            info,
+            getStoredHistoryTail(sid, HANDOFF_TAIL_ENTRIES),
+            getTodos(sid),
+            sessionMemoryLines(sid),
+          ),
+          permissionMode: sessionPermissionMode(sid)?.mode,
+          model: typeof msg.model === "string" && msg.model.trim() ? msg.model.trim() : undefined,
+          now,
+        });
+        // Every live session of this chat belongs to the harness it leaves.
+        const mapped = activeSessions.get(sid);
+        for (const live of liveSessionInstances.instances(sid, mapped ? [mapped] : [])) {
+          live.abort();
+          liveSessionInstances.remove(live, sid);
+        }
+        activeSessions.delete(sid);
+        sessionClients.delete(sid);
+        if (activeSession && sessionInstanceId(activeSession) === sid) {
+          activeSession = null;
+          activeSessionId = null;
+        }
+        saveSession(switched);
+        appendHistory(sid, {
+          role: "notification",
+          content: `Switched from ${backendName(from)} to ${backendName(to)}`,
+          timestamp: now,
+        });
+        if (from === "codex") {
+          // Codex lists its own threads, so the one this chat leaves would
+          // come back as a second chat. Archived, it can still be restored.
+          await archiveCodexAppServerThread(sid, info.cwd).catch((error: unknown) => {
+            console.warn(`[SwitchBackend] Codex could not archive thread ${sid}: ${errorMessage(error) || error}`);
+            archiveCodexRollout(sid);
+          });
+          invalidateCodexNativeListCache();
+        }
+        console.log(`[SwitchBackend] ${sid}: ${from} -> ${to}, ${switched.permissionMode} mode, handoff ${switched.pendingHandoffContext?.length ?? 0} chars`);
+        sendJson({ type: "backend_switched", sessionId: sid, backend: to, permissionMode: switched.permissionMode });
+        broadcastSessionList();
+        break;
+      }
+
       case "clear_context": {
         const sid = msg.sessionId;
         console.log(`[ClearContext] Request received for ${sid}`);
@@ -8761,7 +8865,7 @@ function createConnectionHandler(
             } else {
               attachSessionLifecycleCallbacks(targetSession);
               const resumedSession = targetSession;
-              resumedSession.runQuery(recoveryPrompt, targetSessionId).then(() => {
+              resumedSession.runQuery(recoveryPrompt, threadToResume(resumedSession, targetSessionId)).then(() => {
                 const sid = resumedSession.getSessionId();
                 if (sid && activeSessions.get(sid) === resumedSession && !sessionShouldRemainPooled(resumedSession)) {
                   activeSessions.delete(sid);
@@ -11683,7 +11787,7 @@ async function continueSession(sessionId: string, prompt: string, recoveryId?: s
         }
       }
       if (recoveryId) appendRecoveryNotice(sessionId, "Attempting to resume interrupted work.");
-      const continueRunPromise = session.runQuery(prompt, sessionId);
+      const continueRunPromise = session.runQuery(prompt, threadToResume(session, sessionId));
       const turnAbortState = turnAbortTracker.begin(session);
       continueRunPromise.then(() => {
         if (shuttingDown) return;

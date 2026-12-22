@@ -58,3 +58,36 @@ Existing content limits and compatibility rules remain: at most 256 MiB gzip /
 768 MiB expanded, exact native resume for cross-computer Claude-to-Claude moves,
 and handoff context for other backend combinations. Project files are not copied.
 Bundles and job records currently remain on disk until explicitly cleaned up.
+
+## Handoff context
+
+A harness cannot read another harness's native thread, so a chat that changes
+harness starts a fresh thread that opens with a handoff. `session-handoff.ts`
+builds it from SocketAgent's own transcript, at most 120 KB:
+
+- The newest 40 KB keeps what the user and agent said, each tool call as one
+  line and the first 1,000 characters of each result.
+- Older text is prompts and replies only, back to the limit.
+- Suggested prompts, thinking, helper steps and the task and notification
+  entries that repeat a tool call are left out. A date line marks each day.
+- It opens with the open tasks and, for a switch, the chat's saved memory
+  entries, and tells the agent to search the rest with the Remember tool.
+
+## Switching harness inside a chat
+
+`switch_backend { sessionId, backend, model? }` moves one chat to another
+harness between turns. The server refuses while the chat is working. The chat
+keeps its ID, history, tasks and memory. Its record is marked cleared with the
+handoff waiting, so whichever way the next turn starts (a prompt, a delegated
+report, a scheduled continue) it begins a fresh native thread that then takes
+over the chat's ID, the same as after Clear context. Switching back starts
+another fresh thread; the old native thread is never resumed. Nothing is
+deleted: Claude's thread file stays on disk and a Codex thread is archived.
+
+The permission mode carries over as the closest mode the new harness has that
+is no looser (`permissionModeOn`). A chat that lands on Claude holds that mode
+until its session is next rebuilt, after a restart or a long idle. Then it
+returns to bypassPermissions like any other Claude chat, because the server
+restores only superYolo for Claude (`restorePersistedPermissionMode`). Model,
+effort and harness-only settings do not carry. A computer that supports this sends
+`backendSwitch: { version: 1 }` in its capabilities.

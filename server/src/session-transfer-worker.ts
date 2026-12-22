@@ -10,18 +10,16 @@ import { z } from "zod";
 import { parseHistoryEntry } from "./history-schema";
 import {
   compactHistoryEntryForStorage,
-  hydrateHistoryEntry,
   toolOutputSessionDir,
 } from "./history-storage";
 import type { HistoryEntry } from "./protocol";
 import { redactSecretsDeep } from "./secure-input-store";
+import { HANDOFF_TAIL_ENTRIES, buildSessionHandoffContext } from "./session-handoff";
 import {
-  HANDOFF_TAIL_ENTRIES,
   type BundleHeader,
   type BundleRecord,
   bundleHeaderSchema,
   bundleRecords,
-  buildSessionHandoffContext,
   exportedEntry,
   fileSha256,
   invalidBundle,
@@ -123,7 +121,7 @@ async function exportBundle(task: Task<"export">) {
     if (!gzip.write(`${JSON.stringify(record)}\n`)) await once(gzip, "drain");
   };
   try {
-    const tail = db.getTail(task.sessionId, HANDOFF_TAIL_ENTRIES).map(hydrateHistoryEntry);
+    const tail = db.getTail(task.sessionId, HANDOFF_TAIL_ENTRIES);
     const header: BundleHeader = {
       ...task.header,
       handoffContext: buildSessionHandoffContext(task.header.session, tail, task.header.todos),

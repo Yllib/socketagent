@@ -34,6 +34,7 @@ const {
   estimateSessionTransfer,
   exportSessionTransfer,
   importSessionTransfer,
+  switchedSession,
 } = require("#server/session-transfer");
 
 test.after(() => fs.rmSync(testHome, { recursive: true, force: true }));
@@ -330,4 +331,30 @@ test("full transfers keep large tool output and truncated ones keep its preview"
       deleteSessionArtifacts(id, getSession(id));
     }
   }
+});
+
+test("a chat switched to another harness keeps its ID and starts a fresh thread there", () => {
+  /** @type {import("#server/protocol").SessionInfo} */
+  const chat = {
+    id: "claude-thread", title: "Chat", cwd: "/work", createdAt: "2026-12-20T10:00:00.000Z",
+    lastActive: "2026-12-21T10:00:00.000Z", messagePreview: "", turnCount: 4, running: false, backend: "claude",
+    agentSettings: { model: "claude-opus-5-6", effort: "high", thinking: "adaptive" },
+    lastContextUsage: { inputTokens: 1, outputTokens: 1, contextWindow: 10 },
+  };
+  const now = "2026-12-22T10:00:00.000Z";
+  const onCodex = switchedSession(chat, "codex", { handoffContext: "handoff", permissionMode: "auto", model: "gpt-6.3", now });
+
+  assert.equal(onCodex.id, "claude-thread");
+  assert.equal(onCodex.backend, "codex");
+  assert.equal(onCodex.codexDriver, "app-server");
+  assert.deepEqual(onCodex.agentSettings, { model: "gpt-6.3" }, "Claude's model, effort and thinking stay behind");
+  assert.equal(onCodex.permissionMode, "default");
+  assert.equal(onCodex.contextClearedAt, now);
+  assert.equal(onCodex.pendingHandoffContext, "handoff");
+  assert.equal(onCodex.lastContextUsage, undefined);
+
+  const back = switchedSession(onCodex, "claude", { handoffContext: "again", permissionMode: "default", now });
+  assert.equal(back.codexDriver, undefined);
+  assert.deepEqual(back.agentSettings, {}, "no model chosen means the harness default");
+  assert.equal(back.permissionMode, "default");
 });

@@ -2185,6 +2185,12 @@ export function getHistoryCount(sessionId: string): number {
   return historyDatabase().count(sessionId);
 }
 
+/** The last [limit] entries as stored, oldest first. Spilled tool output is not read back in. */
+export function getStoredHistoryTail(sessionId: string, limit: number): HistoryEntry[] {
+  ensureHistoryDatabaseSession(sessionId);
+  return historyDatabase().getTail(sessionId, limit);
+}
+
 export function getLastHistorySessionSeq(sessionId: string): number {
   ensureHistoryDatabaseSession(sessionId);
   return historyDatabase().maxSessionSeq(sessionId);
@@ -5081,6 +5087,15 @@ export function findCodexRolloutFile(sessionId: string): string | null {
     if (found) break;
   }
   return found;
+}
+
+/**
+ * Moves a Codex thread's rollout into Codex's own archive folder, so Codex
+ * stops listing the thread. For when the app-server could not archive it.
+ */
+export function archiveCodexRollout(sessionId: string): void {
+  const rolloutPath = findCodexRolloutFile(sessionId);
+  if (rolloutPath) archiveCodexNativeRollout(sessionId, rolloutPath);
 }
 
 function archiveCodexNativeRollout(sessionId: string, rolloutPath: string): string {

@@ -1,3 +1,4 @@
+import { permissionModeOn } from "./permission-mode-cap";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
@@ -229,23 +230,56 @@ export async function exportSessionTransfer(
   };
 }
 
-function destinationAgentSettings(
+/** The agent settings a chat keeps on [targetBackend]. Another harness's model and its own controls don't carry. */
+export function destinationAgentSettings(
   source: SessionInfo,
   targetBackend: Backend,
-): SessionInfo["agentSettings"] {
+): NonNullable<SessionInfo["agentSettings"]> {
   const settings = { ...(source.agentSettings || {}) };
   if ((source.backend || "claude") !== targetBackend) {
+    // Each harness names its own models and effort levels.
     delete settings.model;
+    delete settings.effort;
   }
-  if (targetBackend === "codex") {
+  if (targetBackend !== "claude") {
     delete settings.thinking;
     delete settings.claudeAutoCompact;
     delete settings.claudeAutoCompactWindow;
-  } else {
+  }
+  if (targetBackend !== "codex") {
     delete settings.codexFastMode;
     delete settings.codexCollaborationMode;
   }
   return settings;
+}
+
+/**
+ * A chat's stored record once its next turn is to run on [to]. The chat
+ * keeps its ID, history and tasks. Like a transferred chat it is marked
+ * cleared, so its next prompt starts a fresh native thread that opens with
+ * [handoffContext] and then takes over the ID. [permissionMode] is the mode
+ * the chat is in now.
+ */
+export function switchedSession(
+  session: SessionInfo,
+  to: Backend,
+  options: { handoffContext: string; permissionMode: string | null | undefined; model?: string; now: string },
+): SessionInfo {
+  const settings = destinationAgentSettings(session, to);
+  if (options.model) settings.model = options.model;
+  const switched: SessionInfo = {
+    ...session,
+    backend: to,
+    codexDriver: to === "codex" ? "app-server" : undefined,
+    agentSettings: settings,
+    permissionMode: permissionModeOn(to, session.backend || "claude", options.permissionMode),
+    contextClearedAt: options.now,
+    pendingHandoffContext: options.handoffContext,
+  };
+  // These describe the thread it leaves.
+  delete switched.lastContextUsage;
+  delete switched.codexInstructionDelivery;
+  return switched;
 }
 
 export async function importSessionTransfer(

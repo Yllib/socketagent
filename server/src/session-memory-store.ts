@@ -419,12 +419,12 @@ function recentRunContext(sessionId: string, limit: number): string[] {
   });
 }
 
-export function buildSessionMemoryContinuityContext(
-  sessionId: string,
-  cwd: string,
-  reason = "This is a user-requested SocketAgent context rollover inside the same visible session.",
-): string {
-  const state = readState(sessionId);
+/**
+ * The chat's saved memory entries as one line each, pinned first. A handoff to
+ * a fresh thread opens with these, whether the thread is a rollover or a move
+ * to another harness.
+ */
+export function sessionMemoryLines(sessionId: string): string[] {
   const kindOrder: SessionMemoryKind[] = [
     "active_work",
     "constraint",
@@ -433,16 +433,25 @@ export function buildSessionMemoryContinuityContext(
     "project_fact",
     "open_question",
   ];
-  const activeEntries = state.entries
+  return readState(sessionId).entries
     .filter((entry) => entry.status === "active")
     .sort((left, right) => {
       if (left.pinned !== right.pinned) return left.pinned ? -1 : 1;
       return kindOrder.indexOf(left.kind) - kindOrder.indexOf(right.kind);
+    })
+    .map((entry) => {
+      const source = entry.sourceSessionSeq ? ` source_session_seq=${entry.sourceSessionSeq}` : "";
+      return `- [${entry.kind}]${entry.pinned ? " [pinned]" : ""}${source} ${clipped(entry.text, 4_000)}`;
     });
-  const memoryLines = activeEntries.map((entry) => {
-    const source = entry.sourceSessionSeq ? ` source_session_seq=${entry.sourceSessionSeq}` : "";
-    return `- [${entry.kind}]${entry.pinned ? " [pinned]" : ""}${source} ${clipped(entry.text, 4_000)}`;
-  });
+}
+
+export function buildSessionMemoryContinuityContext(
+  sessionId: string,
+  cwd: string,
+  reason = "This is a user-requested SocketAgent context rollover inside the same visible session.",
+): string {
+  const state = readState(sessionId);
+  const memoryLines = sessionMemoryLines(sessionId);
   const runs = recentRunContext(sessionId, state.settings.recentRuns);
   const epoch = state.epochs.at(-1);
   return [

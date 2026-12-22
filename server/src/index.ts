@@ -4972,16 +4972,11 @@ async function restorePersistedPermissionMode(session: Session, sessionInfo?: Se
     return;
   }
   if (!(session instanceof ClaudeSession)) return;
-  // A chat that just arrived from another harness starts in the mode it had
-  // there, so the move cannot loosen it.
-  if (sessionInfo.pendingHandoffContext && persisted && backendHasPermissionMode("claude", persisted)) {
+  // A Claude session starts the SDK in bypassPermissions. The saved mode goes
+  // back on so that reopening, recovery or a move from another harness never
+  // loosens the mode the chat had.
+  if (persisted && backendHasPermissionMode("claude", persisted)) {
     await session.setPermissionMode(persisted, { recordHistory: false });
-    return;
-  }
-  // A Claude session otherwise starts the SDK in bypassPermissions. Super yolo
-  // is the one mode the server itself must carry across resume and recovery.
-  if (persisted === "superYolo") {
-    await session.setPermissionMode("superYolo", { recordHistory: false });
   }
 }
 

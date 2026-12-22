@@ -4819,15 +4819,22 @@ export class ClaudeSession {
         } catch (_) {}
 
         if (message.type === "system" && message.subtype === "init") {
+          const previousSessionId = resumeSessionId || this.sessionId;
           this.sessionId = message.session_id;
           const replacesSessionId = this.replacesSessionId;
-          this.send({
-            type: "session_created",
-            sessionId: message.session_id,
-            ...(replacesSessionId ? { replacesSessionId } : {}),
-            cwd: this.cwd,
-            backend: "claude",
-          });
+          // Announce a session only when its ID is new. Every socket that has
+          // opened this session still receives its output, and an app sitting
+          // in a new, unsent chat takes the next announcement as that chat's
+          // own. A later turn of a session that keeps its ID must stay quiet.
+          if (replacesSessionId || previousSessionId !== message.session_id) {
+            this.send({
+              type: "session_created",
+              sessionId: message.session_id,
+              ...(replacesSessionId ? { replacesSessionId } : {}),
+              cwd: this.cwd,
+              backend: "claude",
+            });
+          }
 
           if (replacesSessionId) {
             // Context was cleared — remap old session ID to this new one

@@ -80,7 +80,9 @@ trap cleanup EXIT
 if $COMPILE; then
   cd "$SERVICE_DIR"
   npx --no-install tsc
-  if [[ -f plugins/tsconfig.json ]]; then (cd plugins && npx --no-install tsc); fi
+  # A stock install has plugins/tsconfig.json and no plugin sources, and tsc
+  # fails on a project with no inputs.
+  if compgen -G "plugins/*.ts" >/dev/null; then (cd plugins && npx --no-install tsc); fi
 fi
 # Captures current runs after compilation. Rejects concurrent prepared restarts.
 if [[ -n "$BOOTSTRAP_SESSION" ]]; then

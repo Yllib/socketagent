@@ -2,7 +2,8 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 
 const {
-  detachedDelegationPatch, isRequestedSubscription, recordsOwedWatchedTurn, startedDelegationRecord, subscriptionWouldLoop,
+  detachedDelegationPatch, isRequestedSubscription, recordsOwedWatchedTurn, sessionNotifiesUser,
+  startedDelegationRecord, subscriptionWouldLoop,
 } = require("#server/session-subscriptions");
 
 /** @typedef {import("#server/delegated-agent-types").DelegatedAgentRecord} DelegatedAgentRecord */
@@ -136,6 +137,19 @@ test("moving a helper out from under its agent ends the default subscription", (
     "a chat started for the user was never under the agent");
   assert.equal(detachedDelegationPatch(record("fan", "helper", { relation: "watch", reportsAllTurns: true })), undefined,
     "a subscription the user allowed on a card stays");
+});
+
+test("a helper notifies the user only once they turn it on", () => {
+  const helper = started("boss", "helper");
+  assert.equal(sessionNotifiesUser(undefined, [helper]), false, "it reports to its agent");
+  assert.equal(sessionNotifiesUser(true, [helper]), true, "the user turned it on");
+  assert.equal(sessionNotifiesUser(undefined, []), true, "a chat the user started");
+  assert.equal(sessionNotifiesUser(undefined, [started("boss", "chat", { args: { standalone: true } })]), true,
+    "a chat an agent started for the user");
+  assert.equal(sessionNotifiesUser(undefined, [{ ...helper, ...detachedDelegationPatch(helper) }]), true,
+    "a helper the user moved out");
+  assert.equal(sessionNotifiesUser(undefined, [record("fan", "chat", { relation: "watch", reportsAllTurns: true })]), true,
+    "a chat an agent only subscribed to");
 });
 
 test("a session cannot subscribe to the agent that follows it", () => {

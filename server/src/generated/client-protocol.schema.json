@@ -1303,6 +1303,29 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "set_session_notifications"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "commandId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "enabled",
+            "sessionId",
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "rename_session"
             },
             "sessionId": {

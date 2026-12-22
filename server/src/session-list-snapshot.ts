@@ -170,6 +170,7 @@ export function sessionListSummary(session: SessionInfo): SessionInfo {
     freshThreadPending: session.freshThreadPending,
     delegatedBySessionId: session.delegatedBySessionId,
     delegationId: session.delegationId,
+    notifyUser: session.notifyUser,
     runStats,
     // Lets the session list edit a Claude session's extra folders before it loads.
     ...(session.agentSettings?.additionalDirectories?.length

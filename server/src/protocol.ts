@@ -554,6 +554,13 @@ export interface DetachSessionMessage {
   sessionId: string;
 }
 
+/** Turns a helper session's working card and finished notification on or off. */
+export interface SetSessionNotificationsMessage {
+  type: "set_session_notifications";
+  sessionId: string;
+  enabled: boolean;
+}
+
 export interface RenameSessionMessage {
   type: "rename_session";
   sessionId: string;
@@ -1769,6 +1776,7 @@ export type ClientMessage = { commandId?: string } & (
   | DeleteSessionMessage
   | MakeSessionPermanentMessage
   | DetachSessionMessage
+  | SetSessionNotificationsMessage
   | RenameSessionMessage
   | DismissTasksMessage
   | ClearContextMessage
@@ -2551,6 +2559,8 @@ export interface SessionInfo {
   /** Full-session delegation lineage, distinct from provider-native subagents. */
   delegatedBySessionId?: string;
   delegationId?: string;
+  /** The user's choice for this session's notifications. See sessionNotifiesUser. */
+  notifyUser?: boolean;
   /**
    * Canonical supervisor whose AgentSession delegation namespace this session
    * may access. Used by scheduled continuation sessions; absent means `id`.

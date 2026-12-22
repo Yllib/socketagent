@@ -3594,6 +3594,9 @@
         "delegationId": {
           "type": "string"
         },
+        "notifyUser": {
+          "type": "boolean"
+        },
         "delegationSupervisorSessionId": {
           "type": "string"
         }

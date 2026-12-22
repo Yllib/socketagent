@@ -211,6 +211,7 @@ import {
 } from "./delegated-agent-store";
 import {
   detachedDelegationPatch, isHelperDelegation, isRequestedSubscription, recordsOwedWatchedTurn,
+  sessionNotifiesUser,
   startedDelegationRecord, subscriptionWouldLoop,
 } from "./session-subscriptions";
 import {
@@ -1235,7 +1236,7 @@ function finishLogicalRunNow(
     runStats: clientRunStats(runStats),
     boundary,
   }), sessionId);
-  if (outcome !== "stopped" && current && !options.suppressNotification) {
+  if (outcome !== "stopped" && current && !options.suppressNotification && !sessionIsQuietHelper(sessionId)) {
     const fallback = outcome === "failed" ? "Prompt failed" : "Prompt complete";
     const info = getSession(sessionId);
     maybeSendPushNotification({
@@ -1279,8 +1280,14 @@ function getSessionActiveStartedAt(session: Session): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+/** A helper nobody turned notifications on for. See sessionNotifiesUser. */
+function sessionIsQuietHelper(sessionId: string): boolean {
+  return !sessionNotifiesUser(getSession(sessionId)?.notifyUser, delegationsForChild(sessionId));
+}
+
 function sessionSuppressesOngoingNotification(session: Session): boolean {
-  return session._suppressOngoingNotification === true;
+  return session._suppressOngoingNotification === true
+    || sessionIsQuietHelper(sessionInstanceId(session));
 }
 
 function sessionShouldRemainPooled(session: Session): boolean {
@@ -1782,6 +1789,8 @@ function serverCapabilitiesPayload(
     issues: settings.issues,
     backendConfig: { version: 1 },
     backendSwitch: { version: 1 },
+    // Helpers are quiet until set_session_notifications turns one on.
+    sessionNotifications: { version: 1 },
     transport: { version: 2 },
     deviceAuth: { version: 1, mode: deviceRegistry.mode },
     // Registering a pass key needs a channel that proved the sender's key.
@@ -1922,6 +1931,7 @@ const sessionPushRuns = new SessionPushRunTracker<Session>();
 function sendSessionStartedPush(session: Session): boolean {
   const sessionId = session.getSessionId?.();
   if (!sessionId) return false;
+  if (sessionIsQuietHelper(sessionId)) return true;
   const startedAt = getSessionActiveStartedAt(session) || new Date().toISOString();
   const run = sessionPushRuns.claimStarted(session, sessionId, startedAt);
   if (!run) return true;
@@ -2665,6 +2675,7 @@ function detachSessionFromSupervisor(sessionId: string): boolean {
   delete info.delegatedBySessionId;
   delete info.delegationId;
   delete info.lifetime;
+  delete info.notifyUser;
   saveSession(info);
   return true;
 }
@@ -7649,6 +7660,19 @@ function createConnectionHandler(
           break;
         }
         console.log(`[DelegatedAgent] Session ${msg.sessionId} moved out from under its supervisor`);
+        broadcastSessionList();
+        broadcastStatusSync();
+        break;
+      }
+
+      case "set_session_notifications": {
+        const info = getSession(msg.sessionId);
+        if (!info) {
+          sendJson({ type: "error", message: `Session ${msg.sessionId} not found` });
+          break;
+        }
+        info.notifyUser = msg.enabled;
+        saveSession(info);
         broadcastSessionList();
         broadcastStatusSync();
         break;

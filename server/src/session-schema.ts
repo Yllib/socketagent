@@ -72,7 +72,7 @@ export const sessionInfoSchema = z.object({
     sourceServerLabel: optionalText, transferredAt: z.string(), mode: z.enum(["move", "clone"]),
   }).passthrough().optional(),
   delegatedBySessionId: optionalText, delegationId: optionalText,
-  delegationSupervisorSessionId: optionalText,
+  delegationSupervisorSessionId: optionalText, notifyUser: z.boolean().optional(),
 } satisfies Shape<SessionInfo>).passthrough();
 
 const sessionsSchema = z.array(sessionInfoSchema);

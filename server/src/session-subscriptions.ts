@@ -6,6 +6,20 @@ export function isHelperDelegation(record: DelegatedAgentRecord): boolean {
   return (record.relation ?? "helper") === "helper";
 }
 
+/**
+ * Whether a session sends the user its working card and its finished
+ * notification. A helper reports to the agent that started it, so it stays
+ * quiet until the user turns its notifications on ([choice]). Every other
+ * session notifies, and the app's own mute still applies there. Cards that
+ * wait on the user's answer are sent either way.
+ */
+export function sessionNotifiesUser(
+  choice: boolean | undefined,
+  records: readonly DelegatedAgentRecord[],
+): boolean {
+  return choice ?? !records.some(isHelperDelegation);
+}
+
 export interface StartedDelegation {
   delegationId: string;
   now: string;

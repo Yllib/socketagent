@@ -81,17 +81,58 @@ export function shouldSendForwardedPush(message: Record<string, unknown>): boole
 
 const sentAttentionEvents = new Map<string, number>();
 
+/** A card the phone was told about: a question or permission card, or a request for a secret. */
+export interface AttentionCard {
+  type: "question" | "secure_input_request";
+  sessionId: string;
+  /** The question ID or the secure-input request ID. */
+  interactionId: string;
+}
+
+/** How long an unanswered card waits before the phone buzzes again, and between buzzes after that. */
+const ATTENTION_REMINDER_MS = 60 * 60 * 1000;
+
+let attentionCardOpen: (card: AttentionCard) => boolean = () => false;
+
+/**
+ * index.ts says whether a card still waits for the user, since the pending
+ * cards live in the sessions. Until it is set no reminder is sent.
+ */
+export function setAttentionCardOpenCheck(check: (card: AttentionCard) => boolean): void {
+  attentionCardOpen = check;
+}
+
+/**
+ * Calls [remind] every [intervalMs] while [isOpen] holds, with 1 for the
+ * first call, and stops for good the first time it doesn't. The timer never
+ * keeps the process alive.
+ */
+export function repeatWhileOpen(intervalMs: number, isOpen: () => boolean, remind: (count: number) => void): void {
+  const wait = (count: number): void => {
+    setTimeout(() => {
+      if (!isOpen()) return;
+      remind(count);
+      wait(count + 1);
+    }, intervalMs).unref?.();
+  };
+  wait(1);
+}
+
 /**
  * Questions and secure-input requests are live UI events, but FCM is the sole
  * notification transport. Replays use sendTo() and never reach this helper;
  * this process-level guard also prevents duplicate sends across session objects.
+ *
+ * While the card stays unanswered the phone is told again every hour. A
+ * restart drops the reminders along with the waiting cards; the resumed run
+ * asks again and that card starts its own.
  */
 export function maybeSendAgentAttentionPush(
   message: unknown,
   fallbackTitle = "SocketAgent",
 ): void {
   if (!isRecord(message)) return;
-  const type = String(message.type || "");
+  const type = message.type;
   if (type !== "question" && type !== "secure_input_request") return;
   const sessionId = String(message.sessionId || "");
   if (!sessionId) return;
@@ -117,22 +158,31 @@ export function maybeSendAgentAttentionPush(
   const body = type === "question"
     ? (firstQuestion || "Your agent needs your input")
     : `Secure input requested: ${label}`;
-  const kind = type === "question" ? "input_required" : "secure_input_required";
-  sendPushNotification({
-    title: fallbackTitle.trim() || "SocketAgent",
-    body: body.length > 220 ? `${body.slice(0, 217)}...` : body,
-    sessionId,
-    status: "manual",
-    kind,
-    data: { eventId },
-    showNotification: false,
-  }).then((result) => {
-    if (result.attempted > 0) {
-      console.log(`[Push] FCM sent ${result.sent}/${result.attempted} for ${type} session=${sessionId || "none"}`);
-    }
-  }).catch((err: unknown) => {
-    console.warn(`[Push] ${type} push error: ${errorMessage(err)}`);
-  });
+  const send = (text: string, data: Record<string, string>): void => {
+    sendPushNotification({
+      title: fallbackTitle.trim() || "SocketAgent",
+      body: text.length > 220 ? `${text.slice(0, 217)}...` : text,
+      sessionId,
+      status: "manual",
+      kind: type === "question" ? "input_required" : "secure_input_required",
+      data,
+      showNotification: false,
+    }).then((result) => {
+      if (result.attempted > 0) {
+        console.log(`[Push] FCM sent ${result.sent}/${result.attempted} for ${data.eventId}`);
+      }
+    }).catch((err: unknown) => {
+      console.warn(`[Push] ${type} push error: ${errorMessage(err)}`);
+    });
+  };
+  send(body, { eventId });
+  // Each reminder is its own event, so the app doesn't drop it as a repeat.
+  // notificationKey lets the app replace the first notification, not add another.
+  repeatWhileOpen(
+    ATTENTION_REMINDER_MS,
+    () => attentionCardOpen({ type, sessionId, interactionId }),
+    (count) => send(`Still waiting on you. ${body}`, { eventId: `${eventId}:reminder:${count}`, notificationKey: eventId }),
+  );
 }
 
 const STORE_PATH = process.env.PUSH_TOKEN_STORE

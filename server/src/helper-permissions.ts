@@ -262,6 +262,11 @@ export class HelperPermissionCards {
     return "silent";
   }
 
+  /** Whether the card with this question ID is one shown to the user that still waits. */
+  showsCard(shownQuestionId: string): boolean {
+    return this.shownCards.has(shownQuestionId);
+  }
+
   /**
    * AgentSession action=answer from [supervisorSessionId]. False when the
    * question is not a card routed here. Throws when that session is not the

@@ -128,7 +128,7 @@ import type { AiConnectorGrant, AiConnectorSettings } from "./ai-connector-store
 import type { AiConnectorStatusServerMessage, ProjectBoardMemberServerMessage, TranscriptHeader } from "./protocol";
 import { isAuthFailureMessage } from "./backend-auth";
 import { clearBackendHealthOverride, getBackendHealth, getGeminiAvailability, getAdvertisedServerSettings, onBackendHealthChange, getClaudeAutoCompactWindow, getDefaultCwd, getServerSystemPrompt, invalidateBackendHealthCache, isServerSystemPromptInitialized, markBackendAuthRequired, normalizeClaudeAutoCompactWindow, setClaudeAutoCompactWindow, setDefaultCwd, setServerSystemPrompt, getSentFileRetentionDays, setSentFileRetentionDays, setInstallRepairWarning, setPairingProblem, setWindowsServiceWarning } from "./server-settings";
-import { clearPushRegistrations, dropDeviceRegistrations, getPushDeliveryCapabilities, isPushTokenRegistered, maybeSendAgentAttentionPush, registerPushToken, relayPushTokens, sendPushNotification, setPushTransport, shouldSendForwardedPush, unregisterPushToken } from "./push-notifications";
+import { clearPushRegistrations, dropDeviceRegistrations, getPushDeliveryCapabilities, isPushTokenRegistered, maybeSendAgentAttentionPush, setAttentionCardOpenCheck, registerPushToken, relayPushTokens, sendPushNotification, setPushTransport, shouldSendForwardedPush, unregisterPushToken } from "./push-notifications";
 import { pushSealingSecrets } from "./push-sealing";
 import { SessionPushRunTracker, sessionPushEventId } from "./session-push-state";
 import { assertFileManagerPathAllowed, getFileManagerRoots, listFileManagerDirectory, readDirectoryEntries, resolveFileManagerPath, statFileManagerPath, writeFileManagerText } from "./file-manager";
@@ -2856,6 +2856,15 @@ const helperPermissionCards = new HelperPermissionCards({
   newQuestionId: () => createInteractiveRequestId(BUBBLED_PERMISSION_PREFIX),
   retryMs: DELEGATED_QUESTION_RETRY_MS,
 });
+
+// A card is reminded about only while an agent is held up on it: a live
+// session still waits on the question, the user still holds a helper's card
+// in a supervising chat, or the secret is still wanted.
+setAttentionCardOpenCheck((card) => card.type === "secure_input_request"
+  ? isSecureInputPending(card.interactionId)
+  : helperPermissionCards.showsCard(card.interactionId)
+    || [...activeSessions.values(), ...liveSessionInstances.allInstances()]
+      .some((session) => !!session.pendingCard(card.interactionId)));
 
 /** The notification title for a card in a session that may not be running. */
 function sessionCardTitle(sessionId: string): string {

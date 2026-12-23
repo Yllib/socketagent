@@ -1,7 +1,7 @@
 {
-  "version": "1.1.17",
-  "url": "https://github.com/Yllib/socketagent/releases/download/v1.1.17/app-release.apk",
-  "sha256": "0331afaecc9ffea7c811763d54f3ef7a1fbb90a7a35ddc842c0582fa28ebfc52",
-  "size": 138790041,
+  "version": "1.1.18",
+  "url": "https://github.com/Yllib/socketagent/releases/download/v1.1.18/app-release.apk",
+  "sha256": "44f31cabfb28ab8c4879c8098f06bd3908c517185411bbf8480d9250e9ac0906",
+  "size": 138790169,
   "signingCertSha256": "ffce847792875fd4e48ef57ce70171fb3a674b4ccb11666bc24daf8a31ff9bc9"
 }

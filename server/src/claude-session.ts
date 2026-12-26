@@ -700,6 +700,21 @@ export function claudeContinuationPending(
   return Math.max(0, Number(sdkQueuedTurnCount || 0)) > 0 || socketAgentQueuedCount > 0;
 }
 
+/**
+ * A message sent with priority "now" makes Claude Code drop the current model
+ * request and start a new turn. When no reply had begun, as right after a
+ * compaction, it closes the old turn as an error that holds only its own
+ * diagnostic. With the next turn queued, nothing failed.
+ */
+export function isReplacedClaudeTurn(
+  result: { subtype: string; errors?: readonly string[] },
+  continuationPending: boolean,
+): boolean {
+  return continuationPending
+    && result.subtype === "error_during_execution"
+    && (result.errors ?? []).every((error) => error.startsWith("[ede_diagnostic]"));
+}
+
 function isCancelledToolResult(output: string): boolean {
   const trimmed = output.trim();
   return TOOL_CANCELLED_SENTINELS.some((s) => trimmed.startsWith(s));
@@ -6218,6 +6233,7 @@ export class ClaudeSession {
             );
           }
 
+          const replaced = isReplacedClaudeTurn(result, continuationPending);
           this.send({
             type: "result",
             content: lastResultContent,
@@ -6230,10 +6246,12 @@ export class ClaudeSession {
             totalUsage,
             numTurns: result.num_turns,
             stopReason: result.stop_reason || undefined,
-            resultSubtype: result.is_error && result.subtype === "success" ? "error_during_execution" : result.subtype || undefined,
+            resultSubtype: replaced
+              ? undefined
+              : result.is_error && result.subtype === "success" ? "error_during_execution" : result.subtype || undefined,
             terminalReason: result.terminal_reason || undefined,
             fastModeState: result.fast_mode_state || undefined,
-            errors: resultErrors?.length ? resultErrors : result.is_error ? [resultText || "Claude turn failed"] : undefined,
+            errors: replaced ? undefined : resultErrors?.length ? resultErrors : result.is_error ? [resultText || "Claude turn failed"] : undefined,
             permissionDenials: result.permission_denials?.length ? result.permission_denials : undefined,
             ...this._turnCorrelation,
           });

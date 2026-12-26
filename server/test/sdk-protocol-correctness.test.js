@@ -11,6 +11,7 @@ const {
   CLAUDE_TASK_TOOLS,
   appendClaudeResourceLinks,
   claudeContinuationPending,
+  isReplacedClaudeTurn,
   claudeTurnCorrelation,
   claudeApiRetryDelayMs,
   filterClaudePhoneCommands,
@@ -74,6 +75,15 @@ test("adopts new Claude SDK correlation, queue, command, and resource metadata",
     ]),
     "Created report\n\nResources:\n- [Report](file:///tmp/report.pdf)",
   );
+});
+
+test("a turn replaced by a message sent mid-turn is not an error", () => {
+  const diagnostic = "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use";
+  const result = { subtype: "error_during_execution", errors: [diagnostic] };
+  assert.equal(isReplacedClaudeTurn(result, true), true);
+  assert.equal(isReplacedClaudeTurn(result, false), false);
+  assert.equal(isReplacedClaudeTurn({ ...result, errors: [diagnostic, "API Error: 500"] }, true), false);
+  assert.equal(isReplacedClaudeTurn({ subtype: "error_max_turns", errors: [] }, true), false);
 });
 
 test("keeps Claude task tools required by the SocketAgent task pane explicit", () => {

@@ -26,6 +26,8 @@ export type CodexRealtimeTransport =
   | { type: "webrtc"; sdp: string }
   | { type: "existingCall"; callId: string };
 
+export type CodexRealtimeTextRole = "user" | "developer" | "assistant";
+
 export interface CodexRealtimeMethods {
   "thread/realtime/start": {
     params: {
@@ -36,12 +38,16 @@ export interface CodexRealtimeMethods {
       voice?: string | null;
       flushTranscriptTailOnSessionEnd?: boolean | null;
       prompt?: string | null;
+      /** Context the voice model starts with. v3 ignores `prompt`, so a briefing goes here. */
+      initialItems?: { role: CodexRealtimeTextRole; text: string }[] | null;
+      /** False keeps Codex's own workspace summary out of the call. */
+      includeStartupContext?: boolean | null;
     };
     response: Record<string, never>;
   };
   "thread/realtime/stop": { params: { threadId: string }; response: Record<string, never> };
   "thread/realtime/appendText": {
-    params: { threadId: string; text: string; role: "user" | "developer" | "assistant" };
+    params: { threadId: string; text: string; role: CodexRealtimeTextRole };
     response: Record<string, never>;
   };
   "thread/realtime/listVoices": {
@@ -93,6 +99,8 @@ export interface CodexRealtimeStartOptions {
   sdp: string;
   voice?: string;
   requestId?: string;
+  /** Starts the voice model with only this briefing, and none of Codex's workspace context. */
+  briefing?: string;
 }
 
 export interface CodexRealtimeBridgeOptions {
@@ -115,6 +123,8 @@ export interface CodexRealtimeBridgeOptions {
 export class CodexRealtimeBridge {
   private active = false;
   private closed = false;
+  /** Codex can send transcripts per item and flat. Once items appear, the flat ones repeat them. */
+  private itemTranscripts = false;
   private readonly itemRoles = new Map<string, CodexRealtimeTranscriptRole>();
   private readonly onNotification = (notification: CodexAppServerNotification) => this.handle(notification);
   private readonly onExit = () => this.finish("Codex exited");
@@ -139,6 +149,9 @@ export class CodexRealtimeBridge {
         version: CODEX_REALTIME_VERSION,
         flushTranscriptTailOnSessionEnd: true,
         ...(start.voice ? { voice: start.voice } : {}),
+        ...(start.briefing
+          ? { includeStartupContext: false, initialItems: [{ role: "developer", text: start.briefing }] }
+          : {}),
       } satisfies CodexRealtimeMethods["thread/realtime/start"]["params"]);
     } catch (error) {
       this.finish(error instanceof Error ? error.message : String(error));
@@ -157,12 +170,12 @@ export class CodexRealtimeBridge {
     }
   }
 
-  async appendText(text: string): Promise<void> {
+  async appendText(text: string, role: CodexRealtimeTextRole = "user"): Promise<void> {
     if (!this.active) throw new Error("No realtime session is running");
     const trimmed = text.trim();
     if (!trimmed) throw new Error("Nothing to send");
     await this.options.client.request("thread/realtime/appendText", {
-      threadId: this.options.threadId, text: trimmed, role: "user",
+      threadId: this.options.threadId, text: trimmed, role,
     } satisfies CodexRealtimeMethods["thread/realtime/appendText"]["params"]);
   }
 
@@ -222,11 +235,14 @@ export class CodexRealtimeBridge {
         const role = parsed.success ? transcriptRole.safeParse(parsed.data.role) : null;
         if (!parsed.success || !role?.success) return;
         this.emit({ kind: "transcript_done", role: role.data, text: parsed.data.text });
+        const text = parsed.data.text.trim();
+        if (text && !this.itemTranscripts) this.options.recordTranscript?.(role.data, text);
         return;
       }
       case "thread/realtime/item/started": {
         const parsed = itemSchema.safeParse(params);
         if (!parsed.success || parsed.data.item.type !== "transcriptSegment" || !parsed.data.item.role) return;
+        this.itemTranscripts = true;
         this.itemRoles.set(parsed.data.item.id, parsed.data.item.role);
         this.emit({
           kind: "transcript_delta", role: parsed.data.item.role,

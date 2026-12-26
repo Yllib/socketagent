@@ -5077,6 +5077,97 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "agent_call_answer"
+            },
+            "callId": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "sdp": {
+              "type": "string"
+            },
+            "voice": {
+              "type": "string"
+            },
+            "commandId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "callId",
+            "requestId",
+            "sdp",
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "agent_call_decline"
+            },
+            "callId": {
+              "type": "string"
+            },
+            "commandId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "callId",
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "agent_call_hangup"
+            },
+            "callId": {
+              "type": "string"
+            },
+            "commandId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "callId",
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "agent_call_text"
+            },
+            "callId": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "commandId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "callId",
+            "text",
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "skills_save"
             },
             "name": {

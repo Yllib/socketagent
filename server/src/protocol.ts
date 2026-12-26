@@ -154,6 +154,38 @@ export interface CodexRealtimeListVoicesMessage {
   sessionId?: string;
 }
 
+/**
+ * The user picked up a call an agent placed with CallUser. `status_sync`
+ * carries the open call as `agentCall`. The phone sends its SDP offer here and
+ * follows the call through `codex_realtime_event` messages with this `callId`.
+ */
+export interface AgentCallAnswerMessage {
+  type: "agent_call_answer";
+  callId: string;
+  requestId: string;
+  sdp: string;
+  voice?: string;
+}
+
+/** Turns down a ringing call. */
+export interface AgentCallDeclineMessage {
+  type: "agent_call_decline";
+  callId: string;
+}
+
+/** Hangs up the call this phone answered. */
+export interface AgentCallHangupMessage {
+  type: "agent_call_hangup";
+  callId: string;
+}
+
+/** Typed input into the running call. */
+export interface AgentCallTextMessage {
+  type: "agent_call_text";
+  callId: string;
+  text: string;
+}
+
 export interface RetractQueuedPromptMessage {
   type: "retract_queued_prompt";
   messageId: string;
@@ -1924,6 +1956,10 @@ export type ClientMessage = { commandId?: string } & (
   | CodexRealtimeStopMessage
   | CodexRealtimeTextMessage
   | CodexRealtimeListVoicesMessage
+  | AgentCallAnswerMessage
+  | AgentCallDeclineMessage
+  | AgentCallHangupMessage
+  | AgentCallTextMessage
   | { type: "skills_save"; name: string; scope: "user" | "project"; format: "command" | "skill"; agent?: "claude" | "codex"; frontmatter: Record<string, string>; body: string; filePath?: string }
   | { type: "skills_delete"; filePath: string }
   | { type: "protected_files_list"; requestId?: string }
@@ -3670,9 +3706,30 @@ export type CodexRealtimeEvent =
 export interface CodexRealtimeEventServerMessage {
   type: "codex_realtime_event";
   sessionId: string;
-  /** Echoed from `codex_realtime_start` on the first event of that request. */
+  /**
+   * Echoed from `codex_realtime_start` on the first event of that request, and
+   * from `agent_call_answer` on every event of that call.
+   */
   requestId?: string;
+  /** Set when the event belongs to a call an agent placed with CallUser. */
+  callId?: string;
   event: CodexRealtimeEvent;
+}
+
+/** The call an agent has open with the user, as `agentCall` in `status_sync`. */
+export interface AgentCallInfo {
+  callId: string;
+  /** The session that placed the call. */
+  sessionId: string;
+  state: "ringing" | "live";
+  /** The session's name. */
+  agent: string;
+  project: string;
+  backend: Backend;
+  reason: string;
+  urgent: boolean;
+  /** When ringing stops, in ISO 8601. */
+  expiresAt: string;
 }
 
 export interface CodexRealtimeVoicesServerMessage {

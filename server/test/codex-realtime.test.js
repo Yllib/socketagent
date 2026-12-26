@@ -76,6 +76,14 @@ test("item-scoped transcripts stream with their role and persist when complete",
   assert.deepEqual(recorded, [["user", "fix the build"]]);
 });
 
+test("a thread without items records the flat transcript", async () => {
+  const { bridge, notify, recorded } = fixture();
+  await bridge.start({ sdp: "offer" });
+  notify("thread/realtime/transcript/delta", { threadId: THREAD, role: "user", delta: "ship" });
+  notify("thread/realtime/transcript/done", { threadId: THREAD, role: "user", text: " ship it" });
+  assert.deepEqual(recorded, [["user", "ship it"]]);
+});
+
 test("stop tells Codex, reports closed once and detaches from the client", async () => {
   const { bridge, client, requests, notify, events, closed } = fixture();
   await bridge.start({ sdp: "offer" });

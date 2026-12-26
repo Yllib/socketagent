@@ -30,6 +30,7 @@ import {
   BROWSER_SESSION_DESCRIPTION,
   BROWSER_SESSION_INPUT,
 } from "./app-tool-handlers";
+import { CALL_USER_TOOL_DESCRIPTION, CALL_USER_TOOL_INPUT, handleCallUserTool } from "./call-user-tool";
 import { COMPUTERS_TOOL_DESCRIPTION, COMPUTERS_TOOL_INPUT, handleComputersTool } from "./computers-tool";
 import {
   handleProjectBoardTool,
@@ -81,6 +82,10 @@ export const SOCKETAGENT_APP_TOOLS: SocketAgentAppToolManifest[] = [
   {
     name: "NotifyUser",
     description: "Send an immediate push notification to the user's mobile device.",
+  },
+  {
+    name: "CallUser",
+    description: "Ring the user's phone for a live voice conversation, answer their questions during it, and get the outcome back.",
   },
   {
     name: "ScheduleTask",
@@ -311,6 +316,12 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
       },
     },
     async (args) => handleNotifyUserTool(context, args),
+  );
+
+  server.registerTool(
+    "CallUser",
+    { title: "Call User", description: CALL_USER_TOOL_DESCRIPTION, inputSchema: CALL_USER_TOOL_INPUT },
+    async (args) => handleCallUserTool(context, args),
   );
 
   server.registerTool(

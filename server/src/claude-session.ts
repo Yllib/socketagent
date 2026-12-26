@@ -96,6 +96,7 @@ import { createClaudeAuthRequest, exchangeClaudeAuthCode, ClaudeAuthRequest, CLA
 import { getCachedModelCatalog, modelCatalogIsFresh, saveCachedModelCatalog } from "./model-catalog-store";
 import { claudeModelVersion, claudeVersionLabel, outdatedModelWarning, recordModelChange, recordModelNotice } from "./model-change";
 import { LatestSnapshotDispatcher } from "./latest-snapshot-dispatcher";
+import { CALL_USER_TOOL_DESCRIPTION, CALL_USER_TOOL_INPUT, handleCallUserTool } from "./call-user-tool";
 import { maybeSendAgentAttentionPush } from "./push-notifications";
 import { createInteractiveRequestId } from "./interactive-request-id";
 import { remapSessionMemory } from "./session-memory-store";
@@ -3809,6 +3810,12 @@ export class ClaudeSession {
             async (args) => handleNotifyUserTool(appToolContext, args)
           ),
           tool(
+            "CallUser",
+            CALL_USER_TOOL_DESCRIPTION,
+            CALL_USER_TOOL_INPUT,
+            async (args) => handleCallUserTool(appToolContext, args)
+          ),
+          tool(
             "ScheduleTask",
             "Schedule a Claude or Codex prompt to run automatically at a future time. Creates a new session in the specified directory and executes the prompt when the scheduled time arrives. The server runs 24/7 so the task will execute even if the app is closed. Use this when the user wants to defer a task to run later. Supports provider, model, effort, permission, recurrence, and session-reuse settings. With inSession, the prompt instead arrives in this session as a message when due, so this agent follows up itself with its full context and no separate run.",
             {
@@ -4153,6 +4160,7 @@ export class ClaudeSession {
           "Speak",
           "ScheduleReminder",
           "NotifyUser",
+          "CallUser",
           "ScheduleTask",
           ...(boardTools.taskBatch ? ["TaskBatch"] : []),
           ...(boardTools.projectBoard ? ["ProjectBoard"] : []),

@@ -10,7 +10,10 @@ validator.addSchema(schema, "socketagent-client");
 const contracts = new Map(schema.definitions.JsonClientMessage.anyOf.map((variant, index) => {
   const validate = validator.getSchema<JsonClientMessage>(`socketagent-client#/definitions/JsonClientMessage/anyOf/${index}`);
   if (!validate || "$async" in validate) throw new Error("Invalid client protocol schema");
-  return [variant.properties.type.const, validate];
+  // A union of types has no single `const`, and all its messages would be refused.
+  const type: unknown = variant.properties.type.const;
+  if (typeof type !== "string") throw new Error("Each client message needs its own type");
+  return [type, validate];
 }));
 
 export function parseClientMessage(value: unknown): JsonClientMessage {

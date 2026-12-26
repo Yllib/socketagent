@@ -161,7 +161,7 @@ import { isBackendConnectionError } from "./backend-connection";
 import { getCachedRateLimitEvents } from "./rate-limit-cache";
 import { lastClaudePlanUsage } from "./claude-plan-usage-cache";
 import { fetchGeminiAccountUsage, lastGeminiAccountUsage, type GeminiAccountUsage } from "./gemini-usage";
-import { activeAppMonitorRecords, AppToolContext, rebindAppMonitorsForSession, restoreAppMonitors, setSessionReporter } from "./app-tool-handlers";
+import { activeAppMonitorRecords, AppToolContext, rebindAppMonitorsForSession, reportToSession, restoreAppMonitors, setSessionReporter } from "./app-tool-handlers";
 import type { DurableMonitorRecord } from "./durable-monitor-store";
 import { applyInitialSessionSettings, isClaudeEffort } from "./initial-session-settings";
 import { TurnAbortTracker } from "./turn-abort-tracker";
@@ -255,7 +255,10 @@ import {
   SESSION_RUN_BACKFILL_VERSION,
   setSessionRunSupervisorSettled,
 } from "./session-run-store";
-import type { SessionRunOutcome, HistoryEntry, MemoryCard, MemoryCardServerMessage, QuestionServerMessage, ServerMessage } from "./protocol";
+import { AgentCallManager } from "./agent-calls";
+import { setCallUserRuntime } from "./call-user-tool";
+import { openVoiceCallRelay } from "./voice-call-relay";
+import type { AgentCallInfo, CodexRealtimeEvent, SessionRunOutcome, HistoryEntry, MemoryCard, MemoryCardServerMessage, QuestionServerMessage, ServerMessage } from "./protocol";
 
 let browserRuntimeInstallPromise: Promise<void> | null = null;
 
@@ -1323,6 +1326,7 @@ function autoUpdateBlockReason(): string | null {
   if (activeFileTransfers.size > 0) {
     return `file transfers are active (${describeActiveFileTransfers()})`;
   }
+  if (agentCalls.current) return "an agent is on a call with the user";
   for (const [, session] of activeSessions) {
     // Deliberately the agent's own work, not a detached background command.
     // A command can hang forever — one waiting on stdin it will never get —
@@ -3011,6 +3015,58 @@ async function runSessionReport(sessionId: string, text: string, messageId: stri
   }
 }
 setSessionReporter(runSessionReport);
+
+/** The one call an agent can have open with the user. See agent-calls.ts. */
+const agentCalls = new AgentCallManager({
+  openRelay: openVoiceCallRelay,
+  describe: (sessionId) => {
+    const info = getSession(sessionId);
+    return {
+      agent: sessionCardTitle(sessionId),
+      project: info?.cwd ? path.basename(info.cwd) : "",
+      backend: info?.backend ?? "claude",
+    };
+  },
+  report: (sessionId, text, messageId) => reportToSession(sessionId, text, messageId, "call with the user", 3_000),
+  changed: () => broadcastStatusSync(),
+  sendEvent: (message) => broadcastControlMessage({ ...message }),
+  ring: (call) => sendCallPush(call, "agent_call", `${call.agent} is calling`, {
+    project: call.project,
+    backend: call.backend,
+    agent: call.agent,
+    urgent: call.urgent,
+    expiresAt: call.expiresAt,
+  }),
+  stopRinging: (call, missed) => sendCallPush(call, "agent_call_ended", `${missed ? "Missed call from" : "Call ended:"} ${call.agent}`, { missed }),
+  stateFile: socketAgentDataPath("agent-call.json"),
+});
+setCallUserRuntime({
+  calls: agentCalls,
+  blockedReason: (sessionId) => (sessionIsQuietHelper(sessionId)
+    ? "This session's notifications are off, so it can't call the user. A helper reports to the agent that started it, and that agent can call."
+    : null),
+});
+
+function sendCallPush(
+  call: AgentCallInfo,
+  kind: "agent_call" | "agent_call_ended",
+  title: string,
+  data: Record<string, string | boolean>,
+): void {
+  sendPushNotification({
+    title,
+    body: call.reason,
+    sessionId: call.sessionId,
+    status: "manual",
+    kind,
+    data: { eventId: `${kind}:${call.callId}`, callId: call.callId, ...data },
+    showNotification: false,
+  }).then(({ sent, attempted }) => {
+    console.log(`[Push] FCM sent ${sent}/${attempted} for ${kind} ${call.callId}`);
+  }).catch((error: unknown) => {
+    console.warn(`[Push] ${kind} push error: ${errorMessage(error)}`);
+  });
+}
 
 function deliverDelegatedAgentReport(record: DelegatedAgentRecord, run: DelegatedAgentRun): Promise<void> {
   if (aiConnectorStore.grantForSession(record.supervisorSessionId)) {
@@ -9726,6 +9782,33 @@ function createConnectionHandler(
         break;
       }
 
+      case "agent_call_answer": {
+        const { callId, requestId } = msg;
+        agentCalls.answer(callId, { requestId, sdp: msg.sdp, voice: msg.voice }).catch((e: unknown) => {
+          // Only this phone hears that its answer failed. The call may be running on another.
+          const sessionId = agentCalls.current?.callId === callId ? agentCalls.current.sessionId : "";
+          const event = (value: CodexRealtimeEvent) =>
+            sendJson({ type: "codex_realtime_event", sessionId, callId, requestId, event: value });
+          event({ kind: "error", message: errorMessage(e) });
+          event({ kind: "closed", reason: "failed" });
+        });
+        break;
+      }
+
+      case "agent_call_decline":
+        agentCalls.decline(msg.callId);
+        break;
+
+      case "agent_call_hangup":
+        agentCalls.hangup(msg.callId);
+        break;
+
+      case "agent_call_text":
+        agentCalls.type(msg.callId, msg.text).catch((e: unknown) => {
+          sendJson({ type: "error", message: errorMessage(e) });
+        });
+        break;
+
       case "skills_save": {
         const data = msg;
         if (!data.name || !data.format || !data.scope) {
@@ -12616,6 +12699,7 @@ async function initializeListeningServer(): Promise<void> {
   serverReady = true;
   transferJobs.resume();
   recoverInterruptedSessions();
+  agentCalls.recover();
   const recoveryTimer = setInterval(recoverInterruptedSessions, 2_000);
   recoveryTimer.unref();
   // Crash recovery has claimed its runs by now, so an interrupted fleeting
@@ -12812,6 +12896,8 @@ function buildStatusSyncPayload(): Record<string, unknown> {
     backgroundTaskIds,
     durableMonitors,
     browserSessions,
+    // The call an agent has open with the user, or null. AgentCallInfo in protocol.ts.
+    agentCall: agentCalls.current,
     rateLimits: getCachedRateLimitEvents(),
     ...(Object.keys(sessionActiveStartedAt).length > 0 ? { sessionActiveStartedAt } : {}),
     ...(Object.keys(sessionTitles).length > 0 ? { sessionTitles } : {}),

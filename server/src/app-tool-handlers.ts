@@ -1336,26 +1336,28 @@ export function setSessionReporter(reporter: SessionReporter): void {
   sessionReporter = reporter;
 }
 
-const SECURE_INPUT_REPORT_RETRY_MS = 15_000;
-// Ten minutes of retries while the session compacts, restarts or is busy
-// starting up. A secret saved meanwhile still shows in the agent's inventory.
-const SECURE_INPUT_REPORT_ATTEMPTS = 40;
-
-function reportSecureInputOutcome(ctx: AppToolContext, text: string, messageId: string, attempt = 1): void {
-  const sessionId = ctx.getSessionId();
+/**
+ * Reports to a session, and retries for ten minutes while it compacts,
+ * restarts or is busy starting up.
+ */
+export function reportToSession(
+  sessionId: string,
+  text: string,
+  messageId: string,
+  reason: string,
+  retryMs = 15_000,
+  giveUpAt = Date.now() + 10 * 60_000,
+): void {
   if (!sessionReporter || !sessionId) {
-    console.warn(`[SecureInput] No way to tell session ${sessionId || "(none)"} about ${messageId}`);
+    console.warn(`[Report] No way to tell session ${sessionId || "(none)"} about ${messageId}`);
     return;
   }
-  sessionReporter(sessionId, text, messageId, "secure input").catch((error: unknown) => {
-    if (attempt >= SECURE_INPUT_REPORT_ATTEMPTS) {
-      console.warn(`[SecureInput] Gave up telling ${sessionId} about ${messageId}: ${errorMessage(error)}`);
+  sessionReporter(sessionId, text, messageId, reason).catch((error: unknown) => {
+    if (Date.now() >= giveUpAt) {
+      console.warn(`[Report] Gave up telling ${sessionId} about ${messageId}: ${errorMessage(error)}`);
       return;
     }
-    setTimeout(
-      () => reportSecureInputOutcome(ctx, text, messageId, attempt + 1),
-      SECURE_INPUT_REPORT_RETRY_MS,
-    ).unref();
+    setTimeout(() => reportToSession(sessionId, text, messageId, reason, retryMs, giveUpAt), retryMs).unref();
   });
 }
 
@@ -1422,7 +1424,7 @@ export async function handleRequestSecureInputTool(
         { label, reason: args.reason || "", scope: saved.scope, envHint: saved.envHint },
         resultText,
       );
-      reportSecureInputOutcome(ctx, resultText, `secure-input:${requestId}`);
+      reportToSession(ctx.getSessionId(), resultText, `secure-input:${requestId}`, "secure input");
     },
     (error: unknown) => {
       const text = finalStatus === "cancelled"
@@ -1430,7 +1432,7 @@ export async function handleRequestSecureInputTool(
         : finalStatus === "expired"
           ? `[Secure input] The request for "${label}" expired before the user answered. Ask again if you still need it.`
           : `[Secure input] The request for "${label}" failed: ${errorMessage(error) || error}`;
-      reportSecureInputOutcome(ctx, text, `secure-input:${requestId}`);
+      reportToSession(ctx.getSessionId(), text, `secure-input:${requestId}`, "secure input");
     },
   );
   return {

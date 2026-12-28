@@ -1297,11 +1297,20 @@ export interface StopTaskMessage {
   sessionId?: string;
 }
 
-/** Moves a running Claude Bash command or subagent to the background, like
- *  Ctrl+B in Claude Code, so the turn carries on without waiting for it. */
+/** Moves a running Claude Bash command or subagent, or a SocketAgent tool on
+ *  any backend, to the background, so the turn carries on without waiting. */
 export interface BackgroundTaskMessage {
   type: "background_task";
   toolUseId: string;
+  /** The session to act on. Without it the request acts on the connection's open session. */
+  sessionId?: string;
+}
+
+/** Drops the tool call the agent is waiting on. The agent carries on without its result. */
+export interface InterruptToolMessage {
+  type: "interrupt_tool";
+  /** The tool's name as its card shows it, for the note the agent gets. */
+  tool: string;
   /** The session to act on. Without it the request acts on the connection's open session. */
   sessionId?: string;
 }
@@ -1841,6 +1850,7 @@ export type ClientMessage = { commandId?: string } & (
   | SetSystemPromptMessage
   | StopTaskMessage
   | BackgroundTaskMessage
+  | InterruptToolMessage
   | StopMonitorMessage
   | ForkSessionMessage
   | SetModelMessage

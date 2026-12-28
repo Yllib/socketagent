@@ -256,6 +256,7 @@ import {
   setSessionRunSupervisorSettled,
 } from "./session-run-store";
 import { AgentCallManager } from "./agent-calls";
+import { keepBackgroundAppTools, recoverBackgroundAppTools, setAppToolReporter } from "./app-tool-calls";
 import { setCallUserRuntime } from "./call-user-tool";
 import { openVoiceCallRelay } from "./voice-call-relay";
 import type { AgentCallInfo, CodexRealtimeEvent, SessionRunOutcome, HistoryEntry, MemoryCard, MemoryCardServerMessage, QuestionServerMessage, ServerMessage } from "./protocol";
@@ -1775,6 +1776,7 @@ function serverCapabilitiesPayload(
     sidePrompt: { version: 2 },
     multiSession: { version: 1 },
     claudeBackgroundTasks: { version: 1 },
+    toolControls: { version: 1 },
     claudeAdditionalDirectories: { version: 1 },
     browserSessions: {
       version: 3,
@@ -3015,6 +3017,7 @@ async function runSessionReport(sessionId: string, text: string, messageId: stri
   }
 }
 setSessionReporter(runSessionReport);
+setAppToolReporter(reportToSession);
 
 /** The one call an agent can have open with the user. See agent-calls.ts. */
 const agentCalls = new AgentCallManager({
@@ -6834,7 +6837,7 @@ function createConnectionHandler(
           console.log(`[Inject] Session running, injecting user message inline (priority=${priority}, messageId=${messageId})`);
           const injectOptions = activeSession instanceof CodexSession
             ? { fastMode: promptCodexFastMode ?? activeSession.getCodexFastMode() }
-            : { replyToOpenCards: true };
+            : { fromUser: true };
           const injectionPromise = activeSession.injectMessage(
             msg.text,
             priority,
@@ -9460,14 +9463,26 @@ function createConnectionHandler(
       case "background_task": {
         const { session: target, id: targetId } = sessionTarget(msg.sessionId);
         const toolUseId = msg.toolUseId;
-        if (!(target instanceof ClaudeSession) || !toolUseId) {
-          sendJson({ sessionId: targetId, type: "error", message: "Only a running Claude command can move to the background" });
+        if (!target || !toolUseId) {
+          sendJson({ sessionId: targetId, type: "error", message: "That chat is not running" });
           break;
         }
         target.backgroundTask(toolUseId).then((moved) => {
-          if (!moved) sendJson({ sessionId: targetId, type: "error", message: "That command already finished" });
+          if (!moved) sendJson({ sessionId: targetId, type: "error", message: "It already finished, or it can't run in the background" });
         }).catch((e: unknown) => {
           sendJson({ sessionId: targetId, type: "error", message: `Could not move it to the background: ${errorMessage(e)}` });
+        });
+        break;
+      }
+
+      case "interrupt_tool": {
+        const { session: target, id: targetId } = sessionTarget(msg.sessionId);
+        if (!target?.isRunning) {
+          sendJson({ sessionId: targetId, type: "error", message: "That tool already finished" });
+          break;
+        }
+        target.interruptTool(msg.tool).catch((e: unknown) => {
+          sendJson({ sessionId: targetId, type: "error", message: `Could not interrupt ${msg.tool}: ${errorMessage(e)}` });
         });
         break;
       }
@@ -12700,6 +12715,7 @@ async function initializeListeningServer(): Promise<void> {
   transferJobs.resume();
   recoverInterruptedSessions();
   agentCalls.recover();
+  recoverBackgroundAppTools(appendHistory);
   const recoveryTimer = setInterval(recoverInterruptedSessions, 2_000);
   recoveryTimer.unref();
   // Crash recovery has claimed its runs by now, so an interrupted fleeting
@@ -15085,6 +15101,7 @@ async function shutdownGracefully(reason: string): Promise<void> {
   }
   flushSessionStore();
   shuttingDown = true;
+  keepBackgroundAppTools();
   serverReady = false;
   // Bound cleanup. The durable journal belongs to startup even if a backend
   // never acknowledges interruption or the OS kills us during shutdown.

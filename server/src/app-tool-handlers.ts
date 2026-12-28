@@ -73,6 +73,7 @@ import {
   type BrowserDownload,
   type BrowserSessionSummary,
 } from "./browser-session-manager";
+import type { AppToolCalls } from "./app-tool-calls";
 import { formatBrowserSnapshot, formatSnapshotChanges, shortUrl } from "./browser-tool-format";
 
 export interface AppToolContext {
@@ -102,6 +103,8 @@ export interface AppToolContext {
   requestPluginAuthorization?(pluginName: string): Promise<boolean>;
   /** A new child's parent board project, until the child has a session ID. */
   getProjectBoardHint?(): string | null;
+  /** Runs this session's tool calls so one can move to the background. */
+  calls?: AppToolCalls;
 }
 
 export interface SessionMemoryToolArgs {

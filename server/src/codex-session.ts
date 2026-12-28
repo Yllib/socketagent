@@ -1,3 +1,4 @@
+import { AppToolCalls, interruptedToolMessage, movedCommandMessage } from "./app-tool-calls";
 import { serviceState } from "./windows-service-env";
 import type { ComputersToolExecutor } from "./computers-tool";
 import type { ClientTransport } from "./client-transport";
@@ -903,6 +904,13 @@ export class CodexSession {
   private pendingModelChange: { previous: string; next: string; reason: string; models: Array<Record<string, unknown>> } | null = null;
   private _queuedPrompts: QueuedPrompt[] = [];
   private _pendingAppServerSteers: PendingAppServerSteer[] = [];
+  /** SocketAgent's own tool calls, which can move to the background mid-call. */
+  private readonly appToolCalls = new AppToolCalls({
+    sessionId: () => this.sessionId || "",
+    send: (message) => this.send(message),
+    appendHistory: (entry) => { if (this.sessionId) appendHistory(this.sessionId, entry); },
+    changed: () => { this.sendBackgroundTerminals(); this.onActivity?.(); },
+  });
   private pendingQuestions = new Map<string, PendingQuestion>();
 
   /** When the oldest card this session is waiting on opened, if any. */
@@ -1012,7 +1020,8 @@ export class CodexSession {
       || this._pendingAppServerSteers.length > 0
       || this.pendingQuestions.size > 0
       || this.hasRunningSubagents
-      || this.backgroundTerminals.size > 0;
+      || this.backgroundTerminals.size > 0
+      || this.appToolCalls.backgroundCount > 0;
   }
 
   private cancelPendingAppServerTurnCompletion(): boolean {
@@ -1115,7 +1124,10 @@ export class CodexSession {
     this.sendBackgroundTerminals();
     this.onActivity?.();
     // The last terminal ending may leave the session idle.
-    if (next.size === 0) this.scheduleAppServerIdleStop();
+    if (next.size === 0) {
+      if (!this.isBusy) void this.releaseAppServerThreadWriter();
+      this.scheduleAppServerIdleStop();
+    }
   }
 
   private sendBackgroundTerminals(ws?: ClientTransport): void {
@@ -1123,12 +1135,15 @@ export class CodexSession {
     if (!sid) return;
     const message: BackgroundTasksChangedServerMessage = {
       type: "background_tasks_changed",
-      tasks: [...this.backgroundTerminals].map(([processId, terminal]) => ({
-        taskId: processId,
-        taskType: "codex_terminal",
-        description: terminal.command,
-        toolUseId: terminal.itemId,
-      })),
+      tasks: [
+        ...[...this.backgroundTerminals].map(([processId, terminal]) => ({
+          taskId: processId,
+          taskType: "codex_terminal",
+          description: terminal.command,
+          toolUseId: terminal.itemId,
+        })),
+        ...this.appToolCalls.backgroundTasks,
+      ],
       sessionId: sid,
     };
     if (ws) this.sendTo(ws, message);
@@ -1187,9 +1202,12 @@ export class CodexSession {
   }
   get sessionModel(): string | null { return this._model; }
   get lastUsage(): NonNullable<CodexSession["_lastUsage"]> | null { return this._lastUsage; }
-  /** Background terminal process ids mapped to their command item ids. */
+  /** Background terminal process ids, and SocketAgent calls in the background, mapped to their item ids. */
   get activeBackgroundTasks(): Map<string, string> {
-    return new Map([...this.backgroundTerminals].map(([processId, terminal]) => [processId, terminal.itemId]));
+    return new Map([
+      ...[...this.backgroundTerminals].map(([processId, terminal]): [string, string] => [processId, terminal.itemId]),
+      ...this.appToolCalls.backgroundTasks.map((task): [string, string] => [task.taskId, task.toolUseId]),
+    ]);
   }
   get lastPreview(): string { return this._lastAssistantText; }
   getSessionId(): string | null { return this.sessionId; }
@@ -1413,7 +1431,7 @@ export class CodexSession {
       if (pending.questionData) this.sendTo(ws, pending.questionData);
     }
     this.sendSubagentSnapshot(ws);
-    if (this.backgroundTerminals.size > 0) this.sendBackgroundTerminals(ws);
+    if (this.activeBackgroundTasks.size > 0) this.sendBackgroundTerminals(ws);
     if (this._lastSupportedCommands) this.sendTo(ws, this._lastSupportedCommands);
     void this.reconcileCodexSubagents();
   }
@@ -1817,8 +1835,41 @@ export class CodexSession {
     stopAppMonitor(taskId, true, true);
   }
 
+  /**
+   * Moves the SocketAgent tool call or shell command behind [toolUseId] to
+   * the background. Codex reads messages while a tool runs, so this only frees
+   * the turn. The result goes to the main agent, so a subagent's own calls
+   * stay put.
+   */
+  async backgroundTask(toolUseId: string): Promise<boolean> {
+    const card = this.appServerActiveToolCalls.get(toolUseId);
+    if (card?.parentToolUseId) return false;
+    if (this.appToolCalls.background(toolUseId)) return true;
+    if (card?.tool !== "Bash" || !this.activeAppServerTurnId) return false;
+    // Interrupting a turn leaves its commands running in background terminals.
+    this.appToolCalls.moveCommand(card.tool, card.input, toolUseId);
+    await this.interruptAndCarryOn(movedCommandMessage(card.tool));
+    return true;
+  }
+
+  /** Cancels the turn with its running [tool] call, then carries on in a new one. */
+  async interruptTool(tool: string): Promise<void> {
+    await this.interruptAndCarryOn(interruptedToolMessage(tool));
+  }
+
+  private async interruptAndCarryOn(text: string): Promise<void> {
+    const turnId = this.activeAppServerTurnId;
+    if (!this._isRunning || !this.appServer || !this.threadId || !turnId) return;
+    const carriedOn = new Promise<void>((resolve, reject) => {
+      this._queuedPrompts.push({ text, priority: "now", resolve, reject });
+    });
+    await this.appServer.interruptTurn({ threadId: this.threadId, turnId });
+    await carriedOn;
+  }
+
   /** Stops a background terminal by process id or by its command item id. */
   async stopTask(taskId: string): Promise<void> {
+    if (this.appToolCalls.stop(taskId)) return;
     const processId = this.backgroundTerminals.has(taskId)
       ? taskId
       : [...this.backgroundTerminals].find(([, terminal]) => terminal.itemId === taskId)?.[0];
@@ -3746,8 +3797,13 @@ export class CodexSession {
     }, delayMs);
   }
 
-  /** Release Codex's one-writer lease without throwing away the warm process. */
+  /**
+   * Release Codex's one-writer lease without throwing away the warm process.
+   * A running background terminal keeps it: Codex reports the command's output
+   * and exit only to a subscribed client. Its end releases the lease instead.
+   */
   private async releaseAppServerThreadWriter(): Promise<void> {
+    if (this.backgroundTerminals.size > 0) return;
     const client = this.appServer;
     const threadId = this.threadId;
     if (!client || !threadId || !this.appServerInitialized) return;
@@ -4124,6 +4180,7 @@ export class CodexSession {
 
   private createAppToolContext(): AppToolContext {
     return {
+      calls: this.appToolCalls,
       getProjectBoardHint: () => this.projectBoardHint,
       getSessionId: () => this.sessionId || "",
       getDelegationSupervisorSessionId: () =>
@@ -4180,6 +4237,7 @@ export class CodexSession {
   async abort(): Promise<void> {
     this.streamSnapshots.flushAll();
     this._abortRequested = true;
+    this.appToolCalls.stopAll();
     this.cancelPendingAppServerQuestions();
     this.cancelPendingAppServerTurnCompletion();
     this.clearQueuedPrompts("Codex turn interrupted");
@@ -5923,6 +5981,7 @@ export class CodexSession {
           timestamp: now(),
         });
         this.appServerToolOutput.delete(item.id);
+        this.appToolCalls.finishCommand(item.id, output);
       }
       return;
     }
@@ -6010,13 +6069,19 @@ export class CodexSession {
           timestamp: now(),
         });
       } else {
-        const output = item.error
-          ? `Error: ${JSON.stringify(item.error)}`
-          : JSON.stringify(item.result ?? null, null, 2);
+        // A moved call returned a note for the agent. Its card waits for the real result.
+        const isNote = isSocketAgentApp && this.appToolCalls.isNote(item.id);
+        const pending = isNote ? { backgroundPending: true } : {};
+        const output = isNote
+          ? ""
+          : item.error
+            ? `Error: ${JSON.stringify(item.error)}`
+            : JSON.stringify(item.result ?? null, null, 2);
         sendItem({
           type: "tool_result",
           toolUseId: item.id,
           output,
+          ...pending,
           sessionId: sid,
         });
         appendItem({
@@ -6024,6 +6089,7 @@ export class CodexSession {
           content: output,
           toolUseId: item.id,
           toolOutput: output,
+          ...pending,
           timestamp: now(),
         });
       }

@@ -14,6 +14,7 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
+import { AppToolCalls, interruptedToolMessage } from "./app-tool-calls";
 import { WebSocket } from "ws";
 import type { ClientTransport } from "./client-transport";
 import type { ComputersToolExecutor } from "./computers-tool";
@@ -81,6 +82,8 @@ import { recordSessionMemoryContextUsage, remapSessionMemory } from "./session-m
 
 const IDLE_STOP_MS = 10 * 60_000;
 const OUT_OF_TURN_STALL_MS = 2 * 60_000;
+/** How long a user message waits for a running tool before the tool moves to the background. */
+const MAKE_WAY_MS = 3_000;
 const MCP_SERVER_NAME = "socketagent_app";
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 const MAX_INLINE_PROMPT_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -513,6 +516,13 @@ export class GeminiSession {
   private thoughtStream: { id: string; content: string; startedAtMs: number } | null = null;
   private activeToolCalls = new Map<string, ActiveToolCall>();
   private backgroundToolCalls = new Map<string, ActiveToolCall>();
+  /** SocketAgent's own tool calls, which can move to the background mid-call. */
+  private readonly appToolCalls = new AppToolCalls({
+    sessionId: () => this.sessionId || "",
+    send: (message) => this.send(message),
+    appendHistory: (entry) => { if (this.sessionId) appendHistory(this.sessionId, entry); },
+    changed: () => { this.emitBackgroundTasksChanged(); this.onActivity?.(); },
+  });
   private pendingQuestions = new Map<string, PendingInteractiveAnswer>();
   private clientSockets = new Set<ClientTransport>();
   private sessionEventDelivery = new SessionEventDelivery<ServerMessage>((message) => this.dispatchToClients(message));
@@ -543,6 +553,7 @@ export class GeminiSession {
     return this._isRunning
       || this._outOfTurnRunning
       || this.backgroundToolCalls.size > 0
+      || this.appToolCalls.backgroundCount > 0
       || this._queuedPrompts.length > 0
       || this._pendingSteers.length > 0
       || this.pendingQuestions.size > 0;
@@ -552,12 +563,13 @@ export class GeminiSession {
   get sessionModel(): string | null { return this._model; }
   get lastUsage(): UsageInfo | null { return this._lastUsage; }
   get activeBackgroundTasks(): Map<string, string> {
-    return new Map(
-      [...this.backgroundToolCalls.entries()].map(([toolUseId, call]) => [
+    return new Map([
+      ...[...this.backgroundToolCalls.entries()].map(([toolUseId, call]): [string, string] => [
         toolUseId,
         String(call.input.description ?? call.input.command ?? call.tool),
       ]),
-    );
+      ...this.appToolCalls.backgroundTasks.map((task): [string, string] => [task.taskId, task.description]),
+    ]);
   }
   get lastPreview(): string { return this._lastAssistantText; }
   getSessionId(): string | null { return this.sessionId; }
@@ -687,7 +699,7 @@ export class GeminiSession {
     this.clientSockets.add(ws);
     if (this._lastSupportedModels) this.sendTo(ws, this._lastSupportedModels);
     if (this._lastSupportedCommands) this.sendTo(ws, this._lastSupportedCommands);
-    if (this.backgroundToolCalls.size > 0) this.emitBackgroundTasksChanged(ws);
+    if (this.activeBackgroundTasks.size > 0) this.emitBackgroundTasksChanged(ws);
     if (!deferLiveReplay) this.sessionEventDelivery.replayTo((message) => this.sendTo(ws, message));
   }
 
@@ -708,7 +720,7 @@ export class GeminiSession {
       if (this.sessionEventDelivery.hasPending("tool_call", toolUseId)) continue;
       this.sendTo(ws, { type: "tool_call", tool: call.tool, input: call.input, toolUseId, sessionId: sid, replay: true });
     }
-    if (this.backgroundToolCalls.size > 0) this.emitBackgroundTasksChanged(ws);
+    if (this.activeBackgroundTasks.size > 0) this.emitBackgroundTasksChanged(ws);
     if (this.thoughtStream) {
       this.sendTo(ws, { type: "thinking", content: this.thoughtStream.content, sessionId: sid, streamId: this.thoughtStream.id, replay: true });
     }
@@ -937,7 +949,7 @@ export class GeminiSession {
    * Steers a running turn at the next safe step via ACP's concurrent
    * `session/prompt`, or queues for after the turn when `priority === "later"`.
    */
-  async injectMessage(text: string, priority: "now" | "next" | "later" = "now", messageId?: string, _options: object = {}): Promise<void> {
+  async injectMessage(text: string, priority: "now" | "next" | "later" = "now", messageId?: string, options: { fromUser?: boolean } = {}): Promise<void> {
     if (!this._isRunning) {
       if (this._outOfTurnRunning) this.finishOutOfTurnRun(false);
       return this.runQuery(text, undefined, messageId ?? "");
@@ -952,7 +964,40 @@ export class GeminiSession {
       this._pendingSteers.push({ text, messageId, resolve, reject });
       this.onActivity?.();
       this.flushPendingSteers();
+      if (options.fromUser) this.makeWayForMessage();
     });
+  }
+
+  /**
+   * agy reads a steered message only once the running tool returns. A
+   * SocketAgent call that is still running a few seconds later moves to the
+   * background. agy's own tools have no such switch.
+   */
+  private makeWayForMessage(): void {
+    const waiting = [...this.activeToolCalls.keys()];
+    setTimeout(() => {
+      for (const toolUseId of waiting) this.moveToBackground(toolUseId);
+    }, MAKE_WAY_MS).unref();
+  }
+
+  private moveToBackground(toolUseId: string): boolean {
+    const card = this.activeToolCalls.get(toolUseId);
+    return card !== undefined && this.appToolCalls.background(toolUseId, card);
+  }
+
+  /** Moves the SocketAgent tool call behind [toolUseId] to the background. */
+  async backgroundTask(toolUseId: string): Promise<boolean> {
+    return this.moveToBackground(toolUseId);
+  }
+
+  /** Cancels the turn with its running [tool] call, then carries on in a new one. */
+  async interruptTool(tool: string): Promise<void> {
+    if (!this._isRunning || !this.client || !this.openSessionId) return;
+    const carriedOn = new Promise<void>((resolve, reject) => {
+      this._queuedPrompts.unshift({ text: interruptedToolMessage(tool), resolve, reject });
+    });
+    this.client.notify("session/cancel", { sessionId: this.openSessionId });
+    await carriedOn;
   }
 
   private flushPendingSteers(): void {
@@ -1019,6 +1064,7 @@ export class GeminiSession {
 
   async abort(): Promise<void> {
     this._abortRequested = true;
+    this.appToolCalls.stopAll();
     this.cancelPendingQuestions();
     this.rejectPendingSteers(new Error("Gemini turn interrupted"));
     for (const prompt of this._queuedPrompts.splice(0)) prompt.reject(new Error("Gemini turn interrupted"));
@@ -1059,6 +1105,7 @@ export class GeminiSession {
 
   /** agy cannot stop one command, so this stops agy, which ends all of its background commands. */
   async stopTask(taskId: string): Promise<void> {
+    if (this.appToolCalls.stop(taskId)) return;
     if (!this.backgroundToolCalls.has(taskId)) return;
     if (this._isRunning) {
       const sid = this.sessionId || this._resumeSessionId;
@@ -1308,6 +1355,7 @@ export class GeminiSession {
 
   private createAppToolContext(): AppToolContext {
     return {
+      calls: this.appToolCalls,
       getProjectBoardHint: () => this.projectBoardHint,
       getSessionId: () => this.sessionId || "",
       getDelegationSupervisorSessionId: () => String(
@@ -1472,9 +1520,12 @@ export class GeminiSession {
           const bgCall = wasActive ? undefined : this.backgroundToolCalls.get(toolUseId);
           if (!wasActive && !bgCall) return;
           if (bgCall) this.backgroundToolCalls.delete(toolUseId);
-          const output = toolOutputText(update) || (update.status === "failed" ? (this._abortRequested ? "(interrupted)" : "(failed)") : "(completed)");
-          this.send({ type: "tool_result", toolUseId, output, sessionId: sid });
-          appendHistory(sid, { role: "tool_result", content: output, toolUseId, toolOutput: output, timestamp: now() });
+          // A moved call returned a note for the agent. Its card waits for the real result.
+          const isNote = this.appToolCalls.isNote(toolUseId);
+          const output = isNote ? "" : toolOutputText(update) || (update.status === "failed" ? (this._abortRequested ? "(interrupted)" : "(failed)") : "(completed)");
+          const pending = isNote ? { backgroundPending: true } : {};
+          this.send({ type: "tool_result", toolUseId, output, ...pending, sessionId: sid });
+          appendHistory(sid, { role: "tool_result", content: output, toolUseId, toolOutput: output, ...pending, timestamp: now() });
           if (bgCall) {
             const status = update.status === "failed" ? "failed" : "completed";
             const summary = String(bgCall.input.description ?? bgCall.input.command ?? bgCall.tool);
@@ -1631,12 +1682,15 @@ export class GeminiSession {
     if (!sid) return;
     const message: ServerMessage = {
       type: "background_tasks_changed",
-      tasks: [...this.backgroundToolCalls.entries()].map(([toolUseId, call]) => ({
-        taskId: toolUseId,
-        taskType: call.tool === "Bash" ? "local_bash" : "background",
-        description: String(call.input.description ?? call.input.command ?? call.tool),
-        toolUseId,
-      })),
+      tasks: [
+        ...[...this.backgroundToolCalls.entries()].map(([toolUseId, call]) => ({
+          taskId: toolUseId,
+          taskType: call.tool === "Bash" ? "local_bash" : "background",
+          description: String(call.input.description ?? call.input.command ?? call.tool),
+          toolUseId,
+        })),
+        ...this.appToolCalls.backgroundTasks,
+      ],
       sessionId: sid,
     };
     if (ws) this.sendTo(ws, message);

@@ -2192,6 +2192,28 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "interrupt_tool"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "commandId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tool",
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "stop_monitor"
             },
             "taskId": {

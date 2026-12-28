@@ -2,6 +2,7 @@ const { parseServerMessage } = require("#server/server-message");
 const assert = require("node:assert/strict"), test = require("node:test"), crypto = require("node:crypto");
 require("./test-data-dir");
 const { CodexSession } = require("#server/codex-session");
+const { setAppToolReporter } = require("#server/app-tool-calls");
 
 /** @type {CodexSession[]} */
 const sessions = [];
@@ -67,6 +68,37 @@ test("background terminals reach the app as stoppable background tasks tied to t
   assert.deepEqual(last.tasks, []);
   assert.equal(f.s.isBusy, false);
   assert.equal(f.s.activeBackgroundTasks.size, 0);
+});
+
+test("a command moved to the background keeps its thread subscription and sends the agent its output", async () => {
+  const f = fixture();
+  /** @type {string[]} */
+  const reports = [];
+  setAppToolReporter((_sessionId, text) => { reports.push(text); });
+  let unsubscribed = 0;
+  f.s.appServer.unsubscribeThread = async () => { unsubscribed += 1; };
+  f.s.appServer.interruptTurn = async () => {
+    f.setTerminals([f.terminal("5984", "exec-1")]);
+    f.s._queuedPrompts.shift()?.resolve();
+  };
+  const item = { type: "commandExecution", id: "exec-1", command: "sleep 600", cwd: "/tmp", commandActions: [] };
+  f.s.handleAppServerNotification("item/started", { threadId: f.s.threadId, item: { ...item, status: "inProgress" } });
+  f.s._isRunning = true;
+  f.s.activeAppServerTurnId = "turn-1";
+  assert.equal(await f.s.backgroundTask("exec-1"), true);
+  f.s._isRunning = false;
+  await f.s.refreshBackgroundTerminals();
+
+  // Without the subscription Codex would never report the output.
+  await f.s.releaseAppServerThreadWriter();
+  assert.equal(unsubscribed, 0);
+
+  f.setTerminals([]);
+  f.s.handleAppServerNotification("item/completed", { threadId: f.s.threadId, item: { ...item, status: "completed", exitCode: 0, aggregatedOutput: "PINEAPPLE" } });
+  await f.s.refreshBackgroundTerminals();
+  assert.equal(reports.length, 1);
+  assert.match(reports[0], /^<socketagent_tool_result tool="Bash">[\s\S]*PINEAPPLE/);
+  assert.equal(unsubscribed, 1);
 });
 
 test("stopping an unknown task sends nothing to Codex", async () => {

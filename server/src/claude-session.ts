@@ -1,3 +1,4 @@
+import { AppToolCalls, interruptedToolMessage } from "./app-tool-calls";
 import { BACKENDS } from "./protocol";
 import type { ClientTransport } from "./client-transport";
 import { isRecord, unknownArray } from "./value-guards";
@@ -767,6 +768,8 @@ interface MonitorState {
 }
 
 const DEFAULT_CLAUDE_WARM_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+/** How often a waiting user message checks for tools that hold it up. */
+const MAKE_WAY_MS = 3_000;
 const CLAUDE_WARM_IDLE_TIMEOUT_MS = (() => {
   const raw = process.env.CLAUDE_WARM_IDLE_TIMEOUT_MS;
   if (!raw) return DEFAULT_CLAUDE_WARM_IDLE_TIMEOUT_MS;
@@ -946,6 +949,15 @@ export class ClaudeSession {
   private _autoCompactEnabled = true;
   private _autoCompactWindow: number | undefined;
   private _autoCompactWindowOverride: number | undefined;
+  /** SocketAgent's own tool calls, which can move to the background mid-call. */
+  private readonly appToolCalls = new AppToolCalls({
+    sessionId: () => this.sessionId || "",
+    send: (message) => this.send(message),
+    appendHistory: (entry) => { if (this.sessionId) appendHistory(this.sessionId, entry); },
+    changed: () => { this._sendBackgroundTasks(); this.onActivity?.(); },
+  });
+  /** Tool calls the main agent is waiting on. A subagent's calls are not in here. */
+  private _foregroundToolIds: Set<string> = new Set();
   private _suppressedToolResultIds: Set<string> = new Set();  // toolUseIds whose results should be hidden from client
   private _taskIdToToolUseId: Map<string, string> = new Map();  // agentId → toolUseId mapping
   private _sdkTaskIds: Set<string> = new Set();
@@ -1190,18 +1202,44 @@ export class ClaudeSession {
   private _stoppedTasks: Set<string> = new Set();  // prevent duplicate stop notifications
 
   /**
-   * Moves the foreground Bash command or subagent that [toolUseId] started to
-   * the background. Its tool call returns at once and the turn continues; the
-   * task reports through a task notification when it settles. False when no
-   * foreground task matches, usually because it already finished.
+   * Moves the foreground Bash command, subagent or SocketAgent tool that
+   * [toolUseId] started to the background. Its tool call returns at once and
+   * the turn continues; the agent hears again when it settles. False when
+   * nothing matches, usually because it already finished.
    */
   async backgroundTask(toolUseId: string): Promise<boolean> {
+    // The result of a moved SocketAgent call goes to the main agent, so a subagent's own calls stay put.
+    if (!this._toolParentIds.has(toolUseId) && this.appToolCalls.background(toolUseId)) return true;
     if (!this.activeQuery) return false;
     return this.activeQuery.backgroundTasks(toolUseId);
   }
 
+  /** Drops the running [tool] call, so the agent carries on without it. */
+  async interruptTool(tool: string): Promise<void> {
+    await this.injectMessage(interruptedToolMessage(tool), "now");
+  }
+
+  /**
+   * Claude reads a queued message only once every running tool returns. While
+   * the message [uuid] waits, this moves each tool that was already running at
+   * the last check to the background, so quick ones still finish normally.
+   */
+  private _makeWayForMessage(uuid: string, seen = new Set(this._foregroundToolIds)): void {
+    setTimeout(() => {
+      if (!this._pendingBoundaryContext.some((entry) => entry.uuid === uuid)) return;
+      for (const toolUseId of this._foregroundToolIds) {
+        if (!seen.has(toolUseId)) continue;
+        this.backgroundTask(toolUseId).catch((error: unknown) => {
+          console.warn(`[Inject] Could not move ${toolUseId} to the background: ${claudeErrorMessage(error)}`);
+        });
+      }
+      this._makeWayForMessage(uuid);
+    }, MAKE_WAY_MS).unref();
+  }
+
   async stopTask(taskId: string): Promise<void> {
     // Deduplicate — only process the first stop request per task
+    if (this.appToolCalls.stop(taskId)) return;
     if (this._stoppedTasks.has(taskId)) {
       console.log(`[StopTask] Already stopped ${taskId}, ignoring`);
       return;
@@ -1611,7 +1649,8 @@ export class ClaudeSession {
   }
 
   get isBusy(): boolean {
-    return this._isRunning || this._isCompacting || this._replacingProcess || this._hasClaudeBackgroundWork();
+    return this._isRunning || this._isCompacting || this._replacingProcess || this._hasClaudeBackgroundWork()
+      || this.appToolCalls.backgroundCount > 0;
   }
 
   get isCompacting(): boolean {
@@ -1877,6 +1916,7 @@ export class ClaudeSession {
       const taskId = task.agentId || task.toolUseId;
       if (!active.has(taskId)) active.set(taskId, task.toolUseId);
     }
+    for (const task of this.appToolCalls.backgroundTasks) active.set(task.taskId, task.toolUseId);
     return active;
   }
 
@@ -2300,22 +2340,29 @@ export class ClaudeSession {
       }
     }
     this._sdkBackgroundTasks = replacement;
-
-    this.send({
-      type: "background_tasks_changed",
-      tasks: Array.from(replacement.values()).map((task) => ({
-        taskId: task.taskId,
-        taskType: task.taskType,
-        description: task.description,
-        ...(this._taskIdToToolUseId.get(task.taskId)
-          ? { toolUseId: this._taskIdToToolUseId.get(task.taskId)! }
-          : {}),
-      })),
-      sessionId: this.sessionId || "",
-    });
+    this._sendBackgroundTasks();
     this._emitActiveSubagentsSnapshot();
     if (!this._isRunning && !this._hasClaudeBackgroundWork()) this._enterWarmIdle();
     this.onActivity?.();
+  }
+
+  private _sendBackgroundTasks(): void {
+    this.send({
+      type: "background_tasks_changed",
+      tasks: [
+        ...Array.from(this._sdkBackgroundTasks.values()).map((task) => {
+          const toolUseId = this._taskIdToToolUseId.get(task.taskId);
+          return {
+            taskId: task.taskId,
+            taskType: task.taskType,
+            description: task.description,
+            ...(toolUseId ? { toolUseId } : {}),
+          };
+        }),
+        ...this.appToolCalls.backgroundTasks,
+      ],
+      sessionId: this.sessionId || "",
+    });
   }
 
   private _resetSdkTaskTracking(
@@ -2394,11 +2441,7 @@ export class ClaudeSession {
     this._activeSubagents.clear();
     this._taskStatePersistedAt.clear();
     if (notify) {
-      this.send({
-        type: "background_tasks_changed",
-        tasks: [],
-        sessionId: this.sessionId || "",
-      });
+      this._sendBackgroundTasks();
       this._emitActiveSubagentsSnapshot();
     }
     this.onActivity?.();
@@ -3177,6 +3220,8 @@ export class ClaudeSession {
 
   async abort(): Promise<void> {
     this._stopRequested = true;
+    this.appToolCalls.stopAll();
+    this._foregroundToolIds.clear();
     this._pendingBoundaryContext = [];
     if (this._staleContinuationTimer) {
       clearTimeout(this._staleContinuationTimer);
@@ -3487,15 +3532,16 @@ export class ClaudeSession {
    *            SDK's cancellation path at that timing.
    *  'later' - priority 'later'. The backend holds it until the whole task ends.
    *
-   * Set `replyToOpenCards` only for messages the user typed. Claude is blocked
-   * inside the tool call while a question, plan or approval card is open, so
-   * a queued message would never be read; it answers those cards instead.
+   * Set `fromUser` only for messages the user typed. Claude is blocked inside
+   * the tool call while a question, plan or approval card is open, so a queued
+   * message would never be read; it answers those cards instead. A 'next'
+   * message also moves long-running tools to the background to get read.
    */
   async injectMessage(
     text: string,
     priority: 'now' | 'next' | 'later' = 'next',
     messageId?: string,
-    options: { replyToOpenCards?: boolean } = {},
+    options: { fromUser?: boolean } = {},
   ): Promise<void> {
     if (!this.isRunning) return;
     // A run whose process is not up yet holds the message until it is.
@@ -3524,7 +3570,7 @@ export class ClaudeSession {
       }));
     }
 
-    if (options.replyToOpenCards && priority !== "later" && this._answerOpenQuestionsWithReply(text)) {
+    if (options.fromUser && priority !== "later" && this._answerOpenQuestionsWithReply(text)) {
       console.log(`[Inject] Message answered the open card`);
       return;
     }
@@ -3532,6 +3578,7 @@ export class ClaudeSession {
     if (atNextBoundary) {
       this._pendingBoundaryContext.push({ text, uuid: userMsgUuid });
       console.log(`[Inject] Message retained for the next safe boundary`);
+      if (options.fromUser) this._makeWayForMessage(userMsgUuid);
       return;
     }
 
@@ -3771,6 +3818,7 @@ export class ClaudeSession {
       };
       this._queryBoardTools = boardTools;
 
+      const appToolCalls = this.appToolCalls;
       // Build the MCP server with app-facing tools.
       const appTools = createSdkMcpServer({
         name: "app",
@@ -3783,19 +3831,19 @@ export class ClaudeSession {
               html: z.string().describe("Complete polished HTML document for the detailed implementation/design plan. SocketAgent preserves and displays this value exactly. Inline assets and HTTPS resources are supported; viewer JavaScript is disabled."),
               plan_id: z.string().optional().describe("Existing plan ID to update. Omit when creating a new plan."),
             },
-            async (args) => handleHtmlPlanTool(appToolContext, args)
+            async (args, extra) => appToolCalls.run("HtmlPlan", args, extra, appToolContext, (ctx) => handleHtmlPlanTool(ctx, args))
           ),
           tool(
             "BrowserSession",
             BROWSER_SESSION_DESCRIPTION,
             BROWSER_SESSION_INPUT,
-            async (args) => handleBrowserSessionTool(appToolContext, args)
+            async (args, extra) => appToolCalls.run("BrowserSession", args, extra, appToolContext, (ctx) => handleBrowserSessionTool(ctx, args))
           ),
           tool(
             "Speak",
             "Speak text aloud to the user via text-to-speech. Use this to provide a concise spoken summary of your response. Keep it natural and conversational — no markdown, no code, no formatting. Summarize rather than reading everything verbatim. Only call this once per response. Avoid starting with a very short sentence — lead with a substantial opening sentence so audio playback begins with meaningful content.",
             { text: z.string().describe("The text to speak aloud to the user") },
-            async (args) => handleSpeakTool(appToolContext, args)
+            async (args, extra) => appToolCalls.run("Speak", args, extra, appToolContext, (ctx) => handleSpeakTool(ctx, args))
           ),
           tool(
             "SendFile",
@@ -3803,7 +3851,7 @@ export class ClaudeSession {
             {
               file_path: z.string().describe("Absolute path to the file to send"),
             },
-            async (args) => handleSendFileTool(appToolContext, args)
+            async (args, extra) => appToolCalls.run("SendFile", args, extra, appToolContext, (ctx) => handleSendFileTool(ctx, args))
           ),
           tool(
             "RequestSecureInput",
@@ -3815,7 +3863,7 @@ export class ClaudeSession {
               scope: z.enum(["session", "project", "global"]).optional().describe("Where to store it. Default: session"),
               timeoutSeconds: z.number().optional().describe("How long the card stays open, 30-86400 seconds. Default: 3600"),
             },
-            async (args) => handleRequestSecureInputTool(appToolContext, args)
+            async (args, extra) => appToolCalls.run("RequestSecureInput", args, extra, appToolContext, (ctx) => handleRequestSecureInputTool(ctx, args))
           ),
           tool(
             "ScheduleReminder",
@@ -3825,7 +3873,7 @@ export class ClaudeSession {
               body: z.string().describe("Optional longer description for the notification body. Use empty string if not needed."),
               scheduledTime: z.string().describe("When to fire the reminder, in ISO 8601 format (e.g. 2026-02-18T15:30:00)"),
             },
-            async (args) => handleScheduleReminderTool(appToolContext, args)
+            async (args, extra) => appToolCalls.run("ScheduleReminder", args, extra, appToolContext, (ctx) => handleScheduleReminderTool(ctx, args))
           ),
           tool(
             "NotifyUser",
@@ -3834,13 +3882,13 @@ export class ClaudeSession {
               title: z.string().describe("Short notification title"),
               body: z.string().describe("Optional notification body. Use empty string if not needed."),
             },
-            async (args) => handleNotifyUserTool(appToolContext, args)
+            async (args, extra) => appToolCalls.run("NotifyUser", args, extra, appToolContext, (ctx) => handleNotifyUserTool(ctx, args))
           ),
           tool(
             "CallUser",
             CALL_USER_TOOL_DESCRIPTION,
             CALL_USER_TOOL_INPUT,
-            async (args) => handleCallUserTool(appToolContext, args)
+            async (args, extra) => appToolCalls.run("CallUser", args, extra, appToolContext, (ctx) => handleCallUserTool(ctx, args))
           ),
           tool(
             "ScheduleTask",
@@ -3862,7 +3910,7 @@ export class ClaudeSession {
               inSession: z.boolean().optional().describe("If true, start no run: when due, send the prompt into this session as a message so this agent handles it here, for example a follow-up to check a reply. Backend, model, effort, permission and reuseSession are ignored."),
               notificationMode: z.enum(["completion", "quiet"]).optional().describe("completion sends the normal completion notification. quiet sends no automatic notifications; the scheduled agent must call NotifyUser if the user should be alerted."),
             },
-            async (args) => handleScheduleTaskTool(appToolContext, args),
+            async (args, extra) => appToolCalls.run("ScheduleTask", args, extra, appToolContext, (ctx) => handleScheduleTaskTool(ctx, args)),
           ),
           ...(boardTools.taskBatch ? [
             tool(
@@ -3882,7 +3930,7 @@ export class ClaudeSession {
                 })).max(200).optional().describe("Tasks for replace or upsert"),
                 task_ids: z.array(z.string()).max(200).optional().describe("Task IDs for delete"),
               },
-              async (args) => handleTaskBatchTool(appToolContext, args)
+              async (args, extra) => appToolCalls.run("TaskBatch", args, extra, appToolContext, (ctx) => handleTaskBatchTool(ctx, args))
             ),
           ] : []),
           ...(boardTools.projectBoard ? [
@@ -3890,7 +3938,7 @@ export class ClaudeSession {
               "ProjectBoard",
               PROJECT_BOARD_TOOL_DESCRIPTION,
               PROJECT_BOARD_TOOL_INPUT,
-              async (args) => handleProjectBoardTool(appToolContext, args),
+              async (args, extra) => appToolCalls.run("ProjectBoard", args, extra, appToolContext, (ctx) => handleProjectBoardTool(ctx, args)),
             ),
           ] : []),
           tool(
@@ -3915,13 +3963,13 @@ export class ClaudeSession {
               question_id: z.string().optional().describe("For answer, the question_id from the child's question report"),
               answers: z.array(z.string()).optional().describe("For answer, one answer per question in order: an option label such as Approve, or your own text"),
             },
-            async (args) => handleAgentSessionTool(appToolContext, args)
+            async (args, extra) => appToolCalls.run("AgentSession", args, extra, appToolContext, (ctx) => handleAgentSessionTool(ctx, args))
           ),
           tool(
             "Computers",
             COMPUTERS_TOOL_DESCRIPTION,
             COMPUTERS_TOOL_INPUT,
-            async (args) => handleComputersTool(appToolContext, args)
+            async (args, extra) => appToolCalls.run("Computers", args, extra, appToolContext, (ctx) => handleComputersTool(ctx, args))
           ),
           tool(
             "Remember",
@@ -3943,7 +3991,7 @@ export class ClaudeSession {
               offset: z.number().int().nonnegative().optional().describe("Search pagination offset"),
               max_chars: z.number().int().min(2000).max(200000).optional().describe("Maximum returned text size. Default 60000"),
             },
-            async (args) => handleRememberTool(appToolContext, args)
+            async (args, extra) => appToolCalls.run("Remember", args, extra, appToolContext, (ctx) => handleRememberTool(ctx, args))
           ),
           tool(
             "Monitor",
@@ -5707,6 +5755,8 @@ export class ClaudeSession {
                 const toolInput = isRecord(block.input) ? block.input : {};
                 if (message.parent_tool_use_id) {
                   this._toolParentIds.set(block.id, message.parent_tool_use_id);
+                } else {
+                  this._foregroundToolIds.add(block.id);
                 }
                 // Don't send AskUserQuestion as a tool_call — it's handled
                 // via canUseTool and rendered as a proper question card
@@ -5864,6 +5914,7 @@ export class ClaudeSession {
             for (const block of apiMessage.content) {
               if (block.type === "tool_result") {
                 const toolUseId = block.tool_use_id || "";
+                this._foregroundToolIds.delete(toolUseId);
 
                 // Skip results for suppressed tools (TodoWrite, AskUserQuestion)
                 if (this._suppressedToolResultIds.has(toolUseId)) {
@@ -5887,7 +5938,8 @@ export class ClaudeSession {
                 const structuredAgentOutput = subagentState
                   ? structuredToolOutput
                   : undefined;
-                let backgroundPending = false;
+                const isAppToolNote = this.appToolCalls.isNote(toolUseId);
+                let backgroundPending = isAppToolNote;
                 if (structuredToolOutput && isClaudeWorkflowLaunchOutput(structuredToolOutput)) {
                   this._trackWorkflowLaunch(structuredToolOutput, toolUseId);
                   backgroundPending = true;
@@ -6051,9 +6103,11 @@ export class ClaudeSession {
                 // The card this result lands in is the one BgBashWatcher
                 // streams the command's real output into, so the harness's
                 // backgrounding notice would only be in the way.
-                const shownOutput = backgrounded
-                  ? stripClaudeBackgroundedBashNotice(output)
-                  : output;
+                const shownOutput = isAppToolNote
+                  ? "" // The note is for the agent. The card waits for the real result.
+                  : backgrounded
+                    ? stripClaudeBackgroundedBashNotice(output)
+                    : output;
                 if (shownOutput.length > CHUNK_THRESHOLD) {
                   const numChunks = Math.ceil(shownOutput.length / CHUNK_SIZE);
                   console.log(`[SDK] <<< tool_result_chunk: toolUseId=${toolUseId} len=${shownOutput.length} chunks=${numChunks}`);
@@ -6334,6 +6388,7 @@ export class ClaudeSession {
       }
     } finally {
       this._cancelPendingQuestions();
+      this._foregroundToolIds.clear();
       // Messages sent while a prompt waits for this process to exit belong to the next one.
       if (!this._replacingProcess) this._pendingBoundaryContext = [];
       if (this._staleContinuationTimer) {

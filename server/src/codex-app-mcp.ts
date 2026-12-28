@@ -29,6 +29,8 @@ import {
   handleTaskBatchTool,
   BROWSER_SESSION_DESCRIPTION,
   BROWSER_SESSION_INPUT,
+  type McpMediaResult,
+  type McpTextResult,
 } from "./app-tool-handlers";
 import { CALL_USER_TOOL_DESCRIPTION, CALL_USER_TOOL_INPUT, handleCallUserTool } from "./call-user-tool";
 import { COMPUTERS_TOOL_DESCRIPTION, COMPUTERS_TOOL_INPUT, handleComputersTool } from "./computers-tool";
@@ -188,6 +190,15 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
     name: "socketagent-app",
     version: "1.0.0",
   });
+  /** Every tool runs through the session's call list, so any of them can move to the background. */
+  const run = <Result extends McpMediaResult>(
+    tool: string,
+    args: Record<string, unknown>,
+    extra: unknown,
+    handler: (context: AppToolContext) => Promise<Result>,
+  ): Promise<Result | McpTextResult> => context.calls
+    ? context.calls.run(tool, args, extra, context, handler)
+    : handler(context);
 
   server.registerTool(
     "HtmlPlan",
@@ -200,7 +211,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         plan_id: z.string().optional().describe("Existing plan ID to update. Omit to create a new plan."),
       },
     },
-    async (args) => handleHtmlPlanTool(context, args),
+    async (args, extra) => run("HtmlPlan", args, extra, (ctx) => handleHtmlPlanTool(ctx, args)),
   );
 
   server.registerTool(
@@ -212,7 +223,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         integration: z.string().min(1).max(100).describe("Installed private integration name, for example outlook-auth or ibs-auth"),
       },
     },
-    async ({ integration }) => handlePrivateIntegrationAuthTool(context, integration),
+    async (args, extra) => run("PrivateIntegrationAuth", args, extra, (ctx) => handlePrivateIntegrationAuthTool(ctx, args.integration)),
   );
 
   server.registerTool(
@@ -222,7 +233,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
       description: BROWSER_SESSION_DESCRIPTION,
       inputSchema: BROWSER_SESSION_INPUT,
     },
-    async (args) => handleBrowserSessionTool(context, args),
+    async (args, extra) => run("BrowserSession", args, extra, (ctx) => handleBrowserSessionTool(ctx, args)),
   );
 
   server.registerTool(
@@ -235,7 +246,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         limit: z.number().optional().describe("Maximum number of skills to return, 1-25"),
       },
     },
-    async (args) => handleSearchSkillsTool(context, args),
+    async (args, extra) => run("SearchSkills", args, extra, (ctx) => handleSearchSkillsTool(ctx, args)),
   );
 
   server.registerTool(
@@ -248,7 +259,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         filePath: z.string().optional().describe("Exact skill file path returned by SearchSkills"),
       },
     },
-    async (args) => handleReadSkillTool(context, args),
+    async (args, extra) => run("ReadSkill", args, extra, (ctx) => handleReadSkillTool(ctx, args)),
   );
 
   server.registerTool(
@@ -260,7 +271,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         text: z.string().describe("The text to speak aloud to the user"),
       },
     },
-    async (args) => handleSpeakTool(context, args),
+    async (args, extra) => run("Speak", args, extra, (ctx) => handleSpeakTool(ctx, args)),
   );
 
   server.registerTool(
@@ -272,7 +283,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         file_path: z.string().describe("Absolute path to the file to send"),
       },
     },
-    async (args) => handleSendFileTool(context, args),
+    async (args, extra) => run("SendFile", args, extra, (ctx) => handleSendFileTool(ctx, args)),
   );
 
   server.registerTool(
@@ -288,7 +299,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         timeoutSeconds: z.number().optional().describe("How long the card stays open, 30-86400 seconds. Default: 3600"),
       },
     },
-    async (args) => handleRequestSecureInputTool(context, args),
+    async (args, extra) => run("RequestSecureInput", args, extra, (ctx) => handleRequestSecureInputTool(ctx, args)),
   );
 
   server.registerTool(
@@ -302,7 +313,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         scheduledTime: z.string().describe("When to fire the reminder, in ISO 8601 format"),
       },
     },
-    async (args) => handleScheduleReminderTool(context, args),
+    async (args, extra) => run("ScheduleReminder", args, extra, (ctx) => handleScheduleReminderTool(ctx, args)),
   );
 
   server.registerTool(
@@ -315,13 +326,13 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         body: z.string().optional().describe("Optional notification body"),
       },
     },
-    async (args) => handleNotifyUserTool(context, args),
+    async (args, extra) => run("NotifyUser", args, extra, (ctx) => handleNotifyUserTool(ctx, args)),
   );
 
   server.registerTool(
     "CallUser",
     { title: "Call User", description: CALL_USER_TOOL_DESCRIPTION, inputSchema: CALL_USER_TOOL_INPUT },
-    async (args) => handleCallUserTool(context, args),
+    async (args, extra) => run("CallUser", args, extra, (ctx) => handleCallUserTool(ctx, args)),
   );
 
   server.registerTool(
@@ -347,7 +358,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         notificationMode: z.enum(["completion", "quiet"]).optional().describe("completion sends the normal completion notification. quiet sends no automatic notifications; the scheduled agent must call NotifyUser if the user should be alerted."),
       },
     },
-    async (args) => handleScheduleTaskTool(context, args),
+    async (args, extra) => run("ScheduleTask", args, extra, (ctx) => handleScheduleTaskTool(ctx, args)),
   );
 
   if (board.taskBatch) {
@@ -371,7 +382,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
           task_ids: z.array(z.string()).max(200).optional().describe("Task IDs for delete"),
         },
       },
-      async (args) => handleTaskBatchTool(context, args),
+      async (args, extra) => run("TaskBatch", args, extra, (ctx) => handleTaskBatchTool(ctx, args)),
     );
   }
 
@@ -383,7 +394,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         description: PROJECT_BOARD_TOOL_DESCRIPTION,
         inputSchema: PROJECT_BOARD_TOOL_INPUT,
       },
-      async (args) => handleProjectBoardTool(context, args),
+      async (args, extra) => run("ProjectBoard", args, extra, (ctx) => handleProjectBoardTool(ctx, args)),
     );
   }
 
@@ -397,7 +408,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         prompt: z.string().describe("The complete readable assignment from the NEW_TASK payload"),
       },
     },
-    async (args) => handleReportSubagentAssignmentTool(context, args),
+    async (args, extra) => run("ReportSubagentAssignment", args, extra, (ctx) => handleReportSubagentAssignmentTool(ctx, args)),
   );
 
   server.registerTool(
@@ -425,7 +436,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         answers: z.array(z.string()).optional().describe("For answer, one answer per question in order: an option label such as Approve, or your own text"),
       },
     },
-    async (args) => handleAgentSessionTool(context, args),
+    async (args, extra) => run("AgentSession", args, extra, (ctx) => handleAgentSessionTool(ctx, args)),
   );
 
   server.registerTool(
@@ -435,7 +446,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
       description: COMPUTERS_TOOL_DESCRIPTION,
       inputSchema: COMPUTERS_TOOL_INPUT,
     },
-    async (args) => handleComputersTool(context, args),
+    async (args, extra) => run("Computers", args, extra, (ctx) => handleComputersTool(ctx, args)),
   );
 
   server.registerTool(
@@ -461,7 +472,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         max_chars: z.number().int().min(2000).max(200000).optional().describe("Maximum returned text size. Default 60000"),
       },
     },
-    async (args) => handleRememberTool(context, args),
+    async (args, extra) => run("Remember", args, extra, (ctx) => handleRememberTool(ctx, args)),
   );
 
   server.registerTool(
@@ -480,7 +491,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         source_entry_id: z.string().optional().describe("Optional supporting transcript entry ID"),
       },
     },
-    async (args) => handleSessionMemoryTool(context, args),
+    async (args, extra) => run("SessionMemory", args, extra, (ctx) => handleSessionMemoryTool(ctx, args)),
   );
 
   server.registerTool(
@@ -496,7 +507,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
         enabled: z.boolean().optional().describe("Set false to stop monitoring a Monitor-started task"),
       },
     },
-    async (args) => handleMonitorTool(context, args),
+    async (args, extra) => run("Monitor", args, extra, (ctx) => handleMonitorTool(ctx, args)),
   );
 
   return server;

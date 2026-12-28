@@ -51,7 +51,7 @@ for (const card of cards) {
     const question = sent.find(message => message.type === "question");
     assert.ok(question);
 
-    await value.injectMessage("Use green instead", "now", "m1", { replyToOpenCards: true });
+    await value.injectMessage("Use green instead", "now", "m1", { fromUser: true });
     const decision = await waiting;
     assert.equal(decision.behavior, "deny");
     assert.ok("message" in decision);
@@ -84,7 +84,7 @@ test("messages the user did not type leave the card open", async () => {
 
 test("with no open card a chat message is injected as usual", async () => {
   const { value, streamed } = runningSession();
-  await value.injectMessage("Keep going", "now", "m2", { replyToOpenCards: true });
+  await value.injectMessage("Keep going", "now", "m2", { fromUser: true });
   assert.equal(streamed.length, 1);
 });
 

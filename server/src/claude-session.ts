@@ -1003,7 +1003,10 @@ export class ClaudeSession {
   private _streamIdentity = new ClaudeStreamIdentity();
   private _querySettingsDirty = false;
   private _queryConsumer: Promise<void> | null = null;
-  private _restartingForSettings = false;
+  /** Waiting for the old Claude process to exit so the next prompt gets a fresh one. */
+  private _replacingProcess = false;
+  /** An idle process was told to exit and has not yet, which takes about two seconds. It takes no prompts. */
+  private _idleProcessClosing = false;
   private _lastPreview: string = "";
   private _lastSessionInit: ServerMessage | null = null;
   private _lastSupportedModels: SupportedModelsServerMessage | null = null;
@@ -1525,7 +1528,8 @@ export class ClaudeSession {
   }
 
   get isRunning(): boolean {
-    return this._isRunning;
+    // A prompt waiting for the old process to exit is a run that is starting.
+    return this._isRunning || this._replacingProcess;
   }
 
   getDelegatedLiveActivity(): DelegatedAgentLiveActivity {
@@ -1607,7 +1611,7 @@ export class ClaudeSession {
   }
 
   get isBusy(): boolean {
-    return this._isRunning || this._isCompacting || this._restartingForSettings || this._hasClaudeBackgroundWork();
+    return this._isRunning || this._isCompacting || this._replacingProcess || this._hasClaudeBackgroundWork();
   }
 
   get isCompacting(): boolean {
@@ -1771,9 +1775,7 @@ export class ClaudeSession {
     this.warmIdleTimer = setTimeout(() => {
       if (!this._isWarmIdle) return;
       console.log(`[WarmIdle] Closing Claude SDK stream for ${sid || "(unknown)"} after ${CLAUDE_WARM_IDLE_TIMEOUT_MS}ms idle`);
-      this._isWarmIdle = false;
-      this.activeInputQueue?.close();
-      try { this.activeQuery?.close(); } catch {}
+      this.closeWarmIdle();
     }, CLAUDE_WARM_IDLE_TIMEOUT_MS);
     this.warmIdleTimer.unref?.();
     console.log(`[WarmIdle] Keeping Claude SDK stream open for ${sid || "(pending)"} (${CLAUDE_WARM_IDLE_TIMEOUT_MS}ms timeout)`);
@@ -3216,6 +3218,7 @@ export class ClaudeSession {
     if (!this._isWarmIdle) return;
     this.streamSnapshots.flushAll();
     this._leaveWarmIdle();
+    this._idleProcessClosing = this.activeQuery !== null;
     this.activeInputQueue?.close();
     try { this.activeQuery?.close(); } catch {}
   }
@@ -3494,8 +3497,10 @@ export class ClaudeSession {
     messageId?: string,
     options: { replyToOpenCards?: boolean } = {},
   ): Promise<void> {
-    if (!this.activeQuery || !this._isRunning) return;
-    const atNextBoundary = priority === 'next';
+    if (!this.isRunning) return;
+    // A run whose process is not up yet holds the message until it is.
+    const runningQuery = this._replacingProcess ? null : this.activeQuery;
+    const atNextBoundary = priority === 'next' || !runningQuery;
     console.log(
       `[Inject] Queuing message (${atNextBoundary ? 'SocketAgent boundary queue' : `priority=${priority}`}):`
       + ` ${text.slice(0, 80)}...`,
@@ -3541,7 +3546,7 @@ export class ClaudeSession {
     };
 
     try {
-      await this.activeQuery.streamInput(singleMessageStream());
+      await runningQuery.streamInput(singleMessageStream());
       console.log(`[Inject] Message injected successfully`);
     } catch (e) {
       console.error(`[Inject] streamInput error: ${e}`);
@@ -3613,20 +3618,27 @@ export class ClaudeSession {
     }
   }
 
-  private async _prepareQuerySettings(): Promise<void> {
-    if (!this._querySettingsDirty || !this.activeQuery) return;
-    if (this._isRunning || this._hasClaudeBackgroundWork()) {
+  /**
+   * Waits out a process the next prompt cannot use, either because its
+   * settings changed or because it is already closing after sitting idle.
+   */
+  private async _retireStaleProcess(): Promise<void> {
+    if (!this.activeQuery || (!this._querySettingsDirty && !this._idleProcessClosing)) return;
+    if (!this._idleProcessClosing && (this._isRunning || this._hasClaudeBackgroundWork())) {
       throw new Error("Claude settings are pending. Finish or stop the current run and background tasks before sending a new prompt.");
     }
     const consumer = this._queryConsumer;
-    this._restartingForSettings = true;
+    this._replacingProcess = true;
+    this._stopRequested = false;
     try {
       this.activeInputQueue?.close();
       this.activeQuery.close();
       if (consumer) await consumer;
       this.activeQuery = null;
       this.activeInputQueue = null;
-    } finally { this._restartingForSettings = false; }
+      this._idleProcessClosing = false;
+    } finally { this._replacingProcess = false; }
+    if (this._stopRequested) throw new Error("Claude session aborted");
   }
 
   async runQuery(
@@ -3652,7 +3664,7 @@ export class ClaudeSession {
       && JSON.stringify(this._queryBoardTools) !== JSON.stringify(boardTools) && !this._hasClaudeBackgroundWork()) {
       this._querySettingsDirty = true;
     }
-    if (this._querySettingsDirty) await this._prepareQuerySettings();
+    await this._retireStaleProcess();
     this.onBeforeRun?.(resumeSessionId);
     if (this.activeQuery && this.activeInputQueue && !this._isRunning) {
       return this._runWarmPrompt(prompt, resumeSessionId, messageId);
@@ -6322,7 +6334,8 @@ export class ClaudeSession {
       }
     } finally {
       this._cancelPendingQuestions();
-      this._pendingBoundaryContext = [];
+      // Messages sent while a prompt waits for this process to exit belong to the next one.
+      if (!this._replacingProcess) this._pendingBoundaryContext = [];
       if (this._staleContinuationTimer) {
         clearTimeout(this._staleContinuationTimer);
         this._staleContinuationTimer = null;
@@ -6341,18 +6354,18 @@ export class ClaudeSession {
       this._isCompacting = false;
       this._runStartedAt = null;
       this._compactStartedAt = null;
-      this._pendingBoundaryContext = [];
       this.activeInputQueue?.close();
       this.activeInputQueue = null;
       try { this.activeQuery?.close(); } catch {}
       this.activeQuery = null;
+      this._idleProcessClosing = false;
       this._rejectPendingTurns(new Error("Claude SDK stream closed"));
       if (this._selfStartedRun) {
         this._selfStartedRun = false;
         this.onHarnessRunStateChanged?.(false);
       }
       this.onActivity?.();
-      if (!this._restartingForSettings) this.onClose?.();
+      if (!this._replacingProcess) this.onClose?.();
       const staleRecovery = this._pendingStaleRecovery;
       this._pendingStaleRecovery = null;
       if (staleRecovery && !this._stopRequested) {

@@ -258,9 +258,58 @@ test("Claude retires warm queries before applying changed query-only settings", 
   value._queryConsumer = Promise.resolve();
   value.setDisallowedTools(["Bash"]);
   assert.equal(value._querySettingsDirty, true);
-  await value._prepareQuerySettings();
+  await value._retireStaleProcess();
   assert.equal(closed, 1);
   assert.equal(value.activeQuery, null);
+});
+
+/** A Claude session sitting idle whose process takes a moment to exit once closed, as the real one does. */
+function idleClaude() {
+  const { value } = session(ClaudeSession);
+  let closed = false;
+  let exited = false;
+  let poolRemovals = 0;
+  value.onClose = () => { poolRemovals++; };
+  value.activeQuery = { close() { closed = true; } };
+  value.activeInputQueue = { close() {}, push() { throw new Error("prompt went to the closing process"); } };
+  const exit = () => {
+    exited = true;
+    value.activeQuery = null;
+    value.activeInputQueue = null;
+    if (!value._replacingProcess) value.onClose();
+  };
+  value._queryConsumer = new Promise(resolve => setTimeout(() => { exit(); resolve(); }, 30));
+  value._isWarmIdle = true;
+  return { value, state: () => ({ closed, exited, poolRemovals }) };
+}
+
+test("a prompt sent while an idle Claude process is closing waits for a fresh one", async () => {
+  const { value, state } = idleClaude();
+  value.closeWarmIdle();
+  const waiting = value._retireStaleProcess();
+  // The chat reads as running, so a second message is injected instead of starting its own run.
+  assert.equal(value.isRunning, true);
+  await value.injectMessage("second message", "now");
+  await waiting;
+  assert.deepEqual(state(), { closed: true, exited: true, poolRemovals: 0 });
+  assert.equal(value.activeQuery, null);
+  assert.equal(value._idleProcessClosing, false);
+  assert.deepEqual(value._takePendingBoundaryContext().map(entry => entry.text), ["second message"]);
+});
+
+test("an idle Claude process that is not closing keeps taking prompts", async () => {
+  const { value, state } = idleClaude();
+  await value._retireStaleProcess();
+  assert.equal(state().closed, false);
+  assert.notEqual(value.activeQuery, null);
+});
+
+test("Stop while waiting for a closing Claude process cancels the prompt", async () => {
+  const { value } = idleClaude();
+  value.closeWarmIdle();
+  const waiting = value._retireStaleProcess();
+  value._stopRequested = true;
+  await assert.rejects(waiting, /aborted/);
 });
 
 test("Codex refuses to claim live permission changes before the turn stops", async () => {

@@ -47,6 +47,7 @@ import {
   QuestionServerMessage,
   SupportedModelsServerMessage,
   ActiveSubagentsServerMessage,
+  SessionSubagent,
   BackgroundTasksChangedServerMessage,
   SupportedCommandsServerMessage,
   SdkEventServerMessage,
@@ -1444,6 +1445,18 @@ export class CodexSession {
     const leaf = agentPath.split(/[\\/]/).filter(Boolean).pop() || "Codex agent";
     const readable = leaf.replace(/[_-]+/g, " ").trim();
     return readable || `Codex agent ${agentId.slice(0, 8)}`;
+  }
+
+  /** Codex subagents at work, for the session list. */
+  runningSubagents(): SessionSubagent[] {
+    return [...this.codexSubagents.values()]
+      .filter((agent) => codexSubagentIsActive(agent.status))
+      .map(({ toolUseId, description, model, parentToolUseId }) => ({
+        toolUseId,
+        description,
+        ...(model ? { model } : {}),
+        ...(parentToolUseId ? { parentToolUseId } : {}),
+      }));
   }
 
   private sendSubagentSnapshot(ws?: ClientTransport): void {

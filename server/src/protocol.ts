@@ -2546,6 +2546,18 @@ export interface SdkSessionListServerMessage {
   }>;
 }
 
+/**
+ * A subagent the backend runs inside a session, as Claude's Agent tool does.
+ * It has no session of its own, so the list shows it under the one it runs in.
+ */
+export interface SessionSubagent {
+  toolUseId: string;
+  description: string;
+  model?: string;
+  /** Tool call of the subagent that started this one. Absent when the session's own agent did. */
+  parentToolUseId?: string;
+}
+
 export interface SessionInfo {
   id: string;
   title: string;
@@ -2607,6 +2619,8 @@ export interface SessionInfo {
   delegationId?: string;
   /** The user's choice for this session's notifications. See sessionNotifiesUser. */
   notifyUser?: boolean;
+  /** List only. The backend's own subagents working in this session right now. */
+  subagents?: SessionSubagent[];
   /**
    * Canonical supervisor whose AgentSession delegation namespace this session
    * may access. Used by scheduled continuation sessions; absent means `id`.

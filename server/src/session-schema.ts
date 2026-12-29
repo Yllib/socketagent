@@ -2,7 +2,7 @@ import { BACKENDS } from "./protocol";
 import { z } from "zod";
 import { sessionRunOutcomeSchema } from "./history-schema";
 import type {
-  AgentSessionSettings, AgentThinkingSetting, SessionInfo,
+  AgentSessionSettings, AgentThinkingSetting, SessionInfo, SessionSubagent,
   SessionRunCurrent, SessionRunRecord, SessionRunStats, UsageInfo,
 } from "./protocol";
 
@@ -73,6 +73,9 @@ export const sessionInfoSchema = z.object({
   }).passthrough().optional(),
   delegatedBySessionId: optionalText, delegationId: optionalText,
   delegationSupervisorSessionId: optionalText, notifyUser: z.boolean().optional(),
+  subagents: z.array(z.object({
+    toolUseId: z.string(), description: z.string(), model: optionalText, parentToolUseId: optionalText,
+  } satisfies Shape<SessionSubagent>).passthrough()).optional(),
 } satisfies Shape<SessionInfo>).passthrough();
 
 const sessionsSchema = z.array(sessionInfoSchema);

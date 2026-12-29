@@ -217,6 +217,7 @@ test('list summaries exclude stored context and per-run records without altering
   const original = session('large', {
     cwd: '/project', lastContextUsage: { text: 'x'.repeat(100000) },
     pendingHandoffContext: 'private context',
+    subagents: [{ toolUseId: 'tool-1', description: 'Projector', model: 'claude-fable-5-2' }],
     runStats: { completedCount: 500, totalDurationMs: 9000,
       current: { runId: 'running', startedAt: '2026-09-25T00:00:00Z' },
       recentRuns: Array.from({length:500}, (/** @type {unknown} */ _,i)=>({runId:`run-${i}`, runNumber:i+1, startedAt:"2026-09-25T00:00:00Z", finishedAt:"2026-09-25T00:00:01Z", outcome:"completed", durationMs:18})) },
@@ -227,6 +228,7 @@ test('list summaries exclude stored context and per-run records without altering
   assert.equal(summary.runStats.recentRuns, undefined);
   assert.equal(summary.lastContextUsage, undefined);
   assert.equal(summary.pendingHandoffContext, undefined);
+  assert.deepEqual(summary.subagents, original.subagents);
   assert.equal(original.runStats.recentRuns.length, 500);
   assert.ok(JSON.stringify(summary).length < 1000);
 });

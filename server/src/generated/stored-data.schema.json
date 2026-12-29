@@ -1111,6 +1111,12 @@
         "notifyUser": {
           "type": "boolean"
         },
+        "subagents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SessionSubagent"
+          }
+        },
         "delegationSupervisorSessionId": {
           "type": "string"
         }
@@ -1229,6 +1235,27 @@
         "finishedAt",
         "durationMs",
         "outcome"
+      ]
+    },
+    "SessionSubagent": {
+      "type": "object",
+      "properties": {
+        "toolUseId": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "parentToolUseId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "toolUseId",
+        "description"
       ]
     },
     "Header": {

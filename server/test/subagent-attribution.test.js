@@ -655,6 +655,34 @@ test("recovers pre-fix Claude task state from durable tool history", () => {
   }]);
 });
 
+test("lists Claude's running subagents by name, model and parent", () => {
+  /** @type {import("#server/protocol").ServerMessage[]} */
+  const sent = [];
+  const session = new ClaudeSession(testSocket(sent), process.cwd(), []);
+  const base = { subagentType: "general-purpose", startedAt: "2026-12-29T12:00:00.000Z", isBackgrounded: true };
+  session._activeSubagents.set("outer", { ...base, toolUseId: "outer", description: "Projector", resolvedModel: "fable", status: "running" });
+  session._activeSubagents.set("inner", { ...base, toolUseId: "inner", description: "Beat map", parentToolUseId: "outer", status: "running" });
+  session._activeSubagents.set("over", { ...base, toolUseId: "over", description: "Old", status: "completed" });
+
+  // The reply names the exact model. An error reply carries a placeholder.
+  session._noteSubagentModel("outer", "claude-fable-5-2");
+  session._noteSubagentModel("outer", "<synthetic>");
+  // Progress describes the current step, which must not rename the subagent.
+  session._handleSdkTaskProgress({
+    task_id: "task-1", tool_use_id: "outer", subagent_type: "general-purpose",
+    description: "Running npm test", last_tool_name: "Bash",
+    usage: { total_tokens: 1, tool_uses: 1, duration_ms: 1 },
+  });
+
+  assert.deepEqual(session.runningSubagents(), [
+    { toolUseId: "outer", description: "Projector", model: "claude-fable-5-2" },
+    { toolUseId: "inner", description: "Beat map", parentToolUseId: "outer" },
+  ]);
+  const progress = sent.find((message) => message.type === "bg_task_progress");
+  assert.equal(progress.description, "Projector");
+  assert.equal(progress.summary, "Running npm test");
+});
+
 test("reduces Claude task lifecycle events by task and tool identity", () => {
   /** @type {import("#server/protocol").ServerMessage[]} */
   const sent = [];

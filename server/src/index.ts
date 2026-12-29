@@ -1393,6 +1393,8 @@ function enrichSessions(sessions: SessionInfo[]): SessionInfo[] {
         ])]
         : s.replacedSessionIds;
       const active = activeSessions.get(s.id);
+      // Claude's can outlive the turn that started them, so an idle chat has them too.
+      const subagents = active?.runningSubagents() ?? [];
       const logicalRun = s.runStats?.current;
       // A persisted logical run alone is not proof of live work: a server
       // restart from an older build may have left `current` behind. Only a
@@ -1410,6 +1412,7 @@ function enrichSessions(sessions: SessionInfo[]): SessionInfo[] {
           ...(memory ? { freshThreadPending: memory.freshThreadPending } : {}),
           running: true,
           ...(activeStartedAt ? { activeStartedAt } : {}),
+          ...(subagents.length ? { subagents } : {}),
           messagePreview: active?.lastPreview || s.messagePreview,
         };
       }
@@ -1420,6 +1423,7 @@ function enrichSessions(sessions: SessionInfo[]): SessionInfo[] {
         ...(memory ? { compactionsSinceRollover: memory.compactionsSinceRollover } : {}),
         ...(memory ? { freshThreadPending: memory.freshThreadPending } : {}),
         ...(expiresAt ? { expiresAt } : {}),
+        ...(subagents.length ? { subagents } : {}),
         running: false,
       };
     });

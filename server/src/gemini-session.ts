@@ -41,6 +41,7 @@ import type {
   QuestionServerMessage,
   ServerMessage,
   SessionInfo,
+  SessionSubagent,
   SessionLifetime,
   SupportedCommandsServerMessage,
   SupportedModelsServerMessage,
@@ -579,6 +580,15 @@ export class GeminiSession {
     if (!this._isRunning) return null;
     const last = [...this.activeToolCalls.entries()].pop();
     return last ? { toolUseId: last[0], name: last[1].tool } : null;
+  }
+  /** Subagents at work, for the session list. agy does not say which model one uses. */
+  runningSubagents(): SessionSubagent[] {
+    return [...this.activeToolCalls, ...this.backgroundToolCalls]
+      .filter(([, call]) => call.tool === "Agent")
+      .map(([toolUseId, call]) => ({
+        toolUseId,
+        description: typeof call.input.description === "string" ? call.input.description : "Subagent",
+      }));
   }
   getDelegatedLiveActivity(): DelegatedAgentLiveActivity {
     const text = this.textStream;

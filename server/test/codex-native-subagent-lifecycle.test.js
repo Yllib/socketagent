@@ -28,7 +28,9 @@ test('native completion settles card once; duplicate spawn cannot resurrect it',
     assert.equal(f.sent.length, 0);
     f.activity('started');
     assert.equal(f.s.isBusy, true);
+    assert.deepEqual(f.s.runningSubagents().map(a => a.description), ['child']);
     f.activity('completed');
+    assert.deepEqual(f.s.runningSubagents(), []);
     f.activity('completed');
     f.activity('started');
     assert.equal(f.s.isBusy, false);

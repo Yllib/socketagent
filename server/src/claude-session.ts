@@ -32,6 +32,7 @@ import { WebSocket } from "ws";
 import {
   ServerMessage,
   ActiveSubagentsServerMessage,
+  SessionSubagent,
   SupportedModelsServerMessage,
   SdkEventServerMessage,
   QuestionServerMessage,
@@ -1943,6 +1944,31 @@ export class ClaudeSession {
     }));
   }
 
+  /** Claude's own subagents at work, for the session list. */
+  runningSubagents(): SessionSubagent[] {
+    return Array.from(this._activeSubagents.values())
+      .filter((task) => task.status === "running" || task.status === "pending")
+      .map(({ toolUseId, description, resolvedModel, parentToolUseId }) => ({
+        toolUseId,
+        description,
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(parentToolUseId ? { parentToolUseId } : {}),
+      }));
+  }
+
+  /**
+   * Notes the model a subagent's reply came from. The launch reports one for a
+   * background subagent only, and a refusal fallback can change it later.
+   */
+  private _noteSubagentModel(toolUseId: string, model: unknown): void {
+    const subagent = this._activeSubagents.get(toolUseId);
+    if (!subagent || typeof model !== "string" || !model || model.startsWith("<")) return;
+    if (subagent.resolvedModel === model) return;
+    subagent.resolvedModel = model;
+    this._emitActiveSubagentsSnapshot();
+    this.onActivity?.();
+  }
+
   private _taskUsage(raw: unknown): ClaudeSubagentState["usage"] | undefined {
     if (!isRecord(raw)) return undefined;
     const totalTokens = Number(raw.total_tokens ?? raw.totalTokens);
@@ -2191,12 +2217,17 @@ export class ClaudeSession {
       (toolUseId && this._activeSubagents.has(toolUseId))
       || this._isSubagentTask(undefined, tp.subagent_type),
     );
+    // A subagent's progress describes what it is doing now ("Running npm test").
+    // Its name stays the one it started with.
+    const known = toolUseId ? this._activeSubagents.get(toolUseId) : undefined;
+    const description = known?.description || String(tp.description || "");
+    const summary = String(tp.summary || (known && tp.description !== known.description ? tp.description : "") || "");
     if (toolUseId && isSubagent) {
-      const previous = this._activeSubagents.get(toolUseId);
+      const previous = known;
       this._activeSubagents.set(toolUseId, {
         toolUseId,
         agentId: taskId || previous?.agentId,
-        description: String(tp.description || previous?.description || "Agent"),
+        description: description || "Agent",
         subagentType: String(tp.subagent_type || previous?.subagentType || ""),
         startedAt: previous?.startedAt || new Date().toISOString(),
         isBackgrounded: previous?.isBackgrounded ?? this._sdkBackgroundTasks.has(taskId),
@@ -2204,7 +2235,7 @@ export class ClaudeSession {
         ...(previous?.prompt ? { prompt: previous.prompt } : {}),
         ...(previous?.parentToolUseId ? { parentToolUseId: previous.parentToolUseId } : {}),
         ...(previous?.resolvedModel ? { resolvedModel: previous.resolvedModel } : {}),
-        ...(String(tp.summary || previous?.progressSummary || "") ? { progressSummary: String(tp.summary || previous?.progressSummary || "") } : {}),
+        ...(summary || previous?.progressSummary ? { progressSummary: summary || previous?.progressSummary } : {}),
         ...(String(tp.last_tool_name || previous?.lastToolName || "") ? { lastToolName: String(tp.last_tool_name || previous?.lastToolName || "") } : {}),
         ...(usage || previous?.usage ? { usage: usage || previous?.usage } : {}),
       });
@@ -2215,14 +2246,14 @@ export class ClaudeSession {
       taskId,
       taskKind: isWorkflow ? "workflow" : isSubagent ? "subagent" : "background",
       status: "running",
-      content: String(tp.summary || tp.description || ""),
-      taskDescription: String(tp.description || subagent?.description || "") || undefined,
+      content: summary || description,
+      taskDescription: description || undefined,
       originToolUseId: toolUseId,
       parentToolUseId: subagent?.parentToolUseId || null,
       taskType: this._sdkBackgroundTasks.get(taskId)?.taskType || undefined,
       subagentType: String(tp.subagent_type || subagent?.subagentType || "") || undefined,
       prompt: subagent?.prompt,
-      progressSummary: String(tp.summary || "") || undefined,
+      progressSummary: summary || undefined,
       lastToolName: String(tp.last_tool_name || "") || undefined,
       usage: usage || subagent?.usage,
       isBackgrounded: this._sdkBackgroundTasks.has(taskId) || subagent?.isBackgrounded,
@@ -2234,11 +2265,11 @@ export class ClaudeSession {
       type: "bg_task_progress",
       taskId,
       toolUseId,
-      description: String(tp.description || ""),
+      description,
       subagentType: String(tp.subagent_type || "") || undefined,
       usage,
       lastToolName: String(tp.last_tool_name || "") || undefined,
-      summary: String(tp.summary || "") || undefined,
+      summary: summary || undefined,
       sessionId: this.sessionId || "",
     });
     this.onActivity?.();
@@ -2473,6 +2504,9 @@ export class ClaudeSession {
     const previousMs = this._taskStatePersistedAt.get(persistenceKey) || 0;
     if (throttleMs > 0 && nowMs - previousMs < throttleMs) return;
     this._taskStatePersistedAt.set(persistenceKey, nowMs);
+    const model = state.originToolUseId
+      ? this._activeSubagents.get(state.originToolUseId)?.resolvedModel
+      : undefined;
     appendHistory(this.sessionId, {
       role: "task_state",
       content: state.content || state.taskDescription || state.taskSubject || "",
@@ -2486,7 +2520,10 @@ export class ClaudeSession {
       parentToolUseId: state.parentToolUseId,
       taskType: state.taskType,
       subagentType: state.subagentType,
-      toolInput: state.prompt ? { prompt: state.prompt } : undefined,
+      toolInput: state.prompt || model ? {
+        ...(state.prompt ? { prompt: state.prompt } : {}),
+        ...(model ? { model } : {}),
+      } : undefined,
       progressSummary: state.progressSummary,
       lastToolName: state.lastToolName,
       taskUsage: state.usage,
@@ -5743,6 +5780,7 @@ export class ClaudeSession {
           }
 
           const apiMessage = message.message;
+          if (message.parent_tool_use_id) this._noteSubagentModel(message.parent_tool_use_id, apiMessage?.model);
           const completedTextParts = this._publishCompletedClaudeBlocks(message);
           if (completedTextParts.length && !message.parent_tool_use_id) {
             sawMainAssistantText = true;
@@ -5870,6 +5908,8 @@ export class ClaudeSession {
                     subagentType,
                     startedAt: now(),
                     prompt: String(toolInput.prompt || ""),
+                    // The model the call asked for, until the subagent's own reply names it.
+                    ...(typeof toolInput.model === "string" && toolInput.model ? { resolvedModel: toolInput.model } : {}),
                     isBackgrounded,
                     status: "running",
                     ...(message.parent_tool_use_id
@@ -5962,7 +6002,7 @@ export class ClaudeSession {
                   }
                   subagentState.description = String(structuredAgentOutput.description || subagentState.description);
                   subagentState.prompt = String(structuredAgentOutput.prompt || subagentState.prompt || "");
-                  subagentState.resolvedModel = String(structuredAgentOutput.resolvedModel || "") || undefined;
+                  subagentState.resolvedModel = String(structuredAgentOutput.resolvedModel || "") || subagentState.resolvedModel;
                   subagentState.isBackgrounded = true;
                   subagentState.status = "running";
                   const outputFile = String(structuredAgentOutput.outputFile || "");
@@ -5977,7 +6017,7 @@ export class ClaudeSession {
                     : "";
                   if (report) output = report;
                   subagentState.status = "completed";
-                  subagentState.resolvedModel = String(structuredAgentOutput.resolvedModel || "") || undefined;
+                  subagentState.resolvedModel = String(structuredAgentOutput.resolvedModel || "") || subagentState.resolvedModel;
                   subagentState.usage = {
                     totalTokens: Number(structuredAgentOutput.totalTokens || 0),
                     toolUses: Number(structuredAgentOutput.totalToolUseCount || 0),

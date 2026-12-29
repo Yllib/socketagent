@@ -3597,6 +3597,9 @@
         "notifyUser": {
           "type": "boolean"
         },
+        "model": {
+          "type": "string"
+        },
         "subagents": {
           "type": "array",
           "items": {

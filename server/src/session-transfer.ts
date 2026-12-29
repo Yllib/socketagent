@@ -278,6 +278,7 @@ export function switchedSession(
   };
   // These describe the thread it leaves.
   delete switched.lastContextUsage;
+  delete switched.model;
   delete switched.codexInstructionDelivery;
   return switched;
 }
@@ -347,6 +348,7 @@ async function importBundle(options: SessionTransferImportOptions): Promise<Sess
     running: false,
     activeStartedAt: undefined,
     agentSettings: destinationAgentSettings(header.session, options.targetBackend),
+    model: options.targetBackend === sourceBackend ? header.session.model : undefined,
     ...(exactNativeResume
       ? { contextClearedAt: undefined, pendingHandoffContext: undefined }
       : { contextClearedAt: now, pendingHandoffContext: header.handoffContext }),

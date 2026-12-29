@@ -139,6 +139,18 @@ export function createNativeRefreshCoordinator(
   };
 }
 
+/**
+ * The model a chat's row names: the one that answered last, else the one in
+ * use or picked. Undefined for "default", which names no model.
+ */
+export function listedModel(
+  session: Pick<SessionInfo, "model" | "agentSettings">,
+  liveModel?: string | null,
+): string | undefined {
+  return [session.model, liveModel, session.agentSettings?.model]
+    .find((model) => model && model !== "default") ?? undefined;
+}
+
 /** List rows carry summaries, never stored context or full analytics history. */
 export function sessionListSummary(session: SessionInfo): SessionInfo {
   const stats = session.runStats;
@@ -171,6 +183,7 @@ export function sessionListSummary(session: SessionInfo): SessionInfo {
     delegatedBySessionId: session.delegatedBySessionId,
     delegationId: session.delegationId,
     notifyUser: session.notifyUser,
+    model: session.model,
     ...(session.subagents?.length ? { subagents: session.subagents } : {}),
     runStats,
     // Lets the session list edit a Claude session's extra folders before it loads.

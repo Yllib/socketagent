@@ -218,6 +218,7 @@ test('list summaries exclude stored context and per-run records without altering
     cwd: '/project', lastContextUsage: { text: 'x'.repeat(100000) },
     pendingHandoffContext: 'private context',
     subagents: [{ toolUseId: 'tool-1', description: 'Projector', model: 'claude-fable-5-2' }],
+    model: 'claude-opus-5-6',
     runStats: { completedCount: 500, totalDurationMs: 9000,
       current: { runId: 'running', startedAt: '2026-09-25T00:00:00Z' },
       recentRuns: Array.from({length:500}, (/** @type {unknown} */ _,i)=>({runId:`run-${i}`, runNumber:i+1, startedAt:"2026-09-25T00:00:00Z", finishedAt:"2026-09-25T00:00:01Z", outcome:"completed", durationMs:18})) },
@@ -229,6 +230,15 @@ test('list summaries exclude stored context and per-run records without altering
   assert.equal(summary.lastContextUsage, undefined);
   assert.equal(summary.pendingHandoffContext, undefined);
   assert.deepEqual(summary.subagents, original.subagents);
+  assert.equal(summary.model, 'claude-opus-5-6');
   assert.equal(original.runStats.recentRuns.length, 500);
   assert.ok(JSON.stringify(summary).length < 1000);
+});
+
+test("a row names the model that answered last, then the picked one, never default", () => {
+  const { listedModel } = require("#server/session-list-snapshot");
+  assert.equal(listedModel({ model: "claude-opus-5-6", agentSettings: { model: "opus" } }, "opus"), "claude-opus-5-6");
+  assert.equal(listedModel({ agentSettings: { model: "gpt-6.1-sol" } }, "gpt-6.3-astra"), "gpt-6.3-astra");
+  assert.equal(listedModel({ agentSettings: { model: "gpt-6.1-sol" } }), "gpt-6.1-sol");
+  assert.equal(listedModel({ agentSettings: { model: "default" } }, null), undefined);
 });

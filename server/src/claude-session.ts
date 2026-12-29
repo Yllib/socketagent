@@ -46,7 +46,7 @@ import {
   ErrorServerMessage,
 } from "./protocol";
 import { ConnectionFailureReporter, isBackendConnectionError } from "./backend-connection";
-import { saveSession, getSession, updateSessionActivity, updateSessionContextUsage, updateSessionAgentSettings, appendHistory, recordUserPrompt, saveTodos, getTodos, remapSession, markQuestionAnswered, appendSdkEvent, cacheToolImage, positionSessionMessage, recordSessionError, clearSessionPendingHandoffContext, removeHistoryEntriesByUuids } from "./session-store";
+import { saveSession, getSession, updateSessionActivity, updateSessionContextUsage, noteSessionModel, updateSessionAgentSettings, appendHistory, recordUserPrompt, saveTodos, getTodos, remapSession, markQuestionAnswered, appendSdkEvent, cacheToolImage, positionSessionMessage, recordSessionError, clearSessionPendingHandoffContext, removeHistoryEntriesByUuids } from "./session-store";
 import { SocketAgentPlugin, SessionContext } from "./plugin-api";
 import {
   AppToolContext,
@@ -4810,7 +4810,10 @@ export class ClaudeSession {
         if (message.type === "assistant") {
           this._retractClaudeMessages(message.supersedes);
           const usedModel = message.message.model;
-          if (usedModel && usedModel !== "<synthetic>") this._turnModels.add(usedModel);
+          if (usedModel && usedModel !== "<synthetic>") {
+            this._turnModels.add(usedModel);
+            if (this.sessionId && !message.parent_tool_use_id) noteSessionModel(this.sessionId, usedModel);
+          }
         }
         if (message.type === "system" && message.subtype === "model_refusal_fallback") {
           this._retractClaudeMessages(message.retracted_message_uuids);

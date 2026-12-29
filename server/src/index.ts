@@ -50,7 +50,7 @@ import { GeminiSession } from "./gemini-session";
 import { startBashCapturePruning } from "./bash-capture";
 import { readFullOutput, startFullOutputTrimming } from "./full-output-store";
 import { listSessions as listStoredSessions, listSessionsWithNativeBackends, getSession, saveSession, getHistory, getHistoryCount, getLastHistorySessionSeq, getHistorySince, getRunBoundary, getHistoryPage, getHistoryPageToLastPrompt, getResumeHistoryPage, getCompletionTranscriptTarget, getHistoryEntryByToolUseId, appVisibleHistory, hasPersistedUserContentPrefix, hasPersistedPrompt, rememberListHistory, rememberSearchAllHistory, markComputerAccessResolved, updateMemoryCards, getMemoryCardEntry, deleteSession, deleteSessionArtifacts, makeSessionPermanent, clearSessionContext, cleanupPendingToolCalls, cleanupAllPendingToolCallsInBatches, compactHistoryStorage, getTodos, dismissTodos, getActiveTaskStates, getBrowserSessionHistory, backfillClaudeTasksFromHistory, settleStaleRuntimeTaskStates, getUnrecordedClaudeMessages, hasClaudeTranscript, appendHistory, appendHistoryBulk, appendNativeHistorySuffix, updateSessionActivity, updateSessionAgentSettings, getSdkEvents, getSdkEventCount, markQuestionAnswered, positionSessionMessage, getPersistedSecureInputRequest, markSecureInputRequestResolved, getLastHistoryTimestamp, listSdkSessions, listCodexSessions, listCodexNativeSdkSessions, readCodexRolloutHistory, readCodexRolloutAgentSettings, readCodexAppServerThreadHistory, getRecentCwds, addRecentCwd, removeRecentCwd, truncateHistoryAtMessage, getLastPromptSuggestion, getLastPermissionMode, onSessionInfoChanged, listArchivesWithNativeCodex, getArchiveHistory, restoreArchive, restoreCodexNativeArchive, deleteArchive, isCodexThreadArchived, isCodexNativeArchiveTs, getCodexNativeThreadSessionInfo, getClaudeNativeSessionInfo, markSessionArchived, archivedSessionIds, renameCodexNativeThread, renameClaudeNativeSession, invalidateCodexNativeListCache, findCodexRolloutFile, getJsonlPath, removeHtmlPlanHistoryEntries, updateHtmlPlanHistoryEntry, repairStoredTranscriptIdentitiesOnce } from "./session-store";
-import { mergeSessionListBase, createNativeRefreshCoordinator, sessionListSummary } from "./session-list-snapshot";
+import { mergeSessionListBase, createNativeRefreshCoordinator, listedModel, sessionListSummary } from "./session-list-snapshot";
 import { expiredFleetingSessions, fleetingExpiresAt, fleetingChildExpiredMessage, requireStartLifetime } from "./fleeting-sessions";
 import { watchNativeSessionFolders } from "./native-session-watcher";
 import { promptNeedsSessionRebind } from "./prompt-session-target";
@@ -1395,6 +1395,7 @@ function enrichSessions(sessions: SessionInfo[]): SessionInfo[] {
       const active = activeSessions.get(s.id);
       // Claude's can outlive the turn that started them, so an idle chat has them too.
       const subagents = active?.runningSubagents() ?? [];
+      const model = listedModel(s, active?.sessionModel);
       const logicalRun = s.runStats?.current;
       // A persisted logical run alone is not proof of live work: a server
       // restart from an older build may have left `current` behind. Only a
@@ -1413,6 +1414,7 @@ function enrichSessions(sessions: SessionInfo[]): SessionInfo[] {
           running: true,
           ...(activeStartedAt ? { activeStartedAt } : {}),
           ...(subagents.length ? { subagents } : {}),
+          ...(model ? { model } : {}),
           messagePreview: active?.lastPreview || s.messagePreview,
         };
       }
@@ -1424,6 +1426,7 @@ function enrichSessions(sessions: SessionInfo[]): SessionInfo[] {
         ...(memory ? { freshThreadPending: memory.freshThreadPending } : {}),
         ...(expiresAt ? { expiresAt } : {}),
         ...(subagents.length ? { subagents } : {}),
+        ...(model ? { model } : {}),
         running: false,
       };
     });
@@ -9511,7 +9514,7 @@ function createConnectionHandler(
           ? activeSession
           : activeSessions.get(targetId) ?? null;
         if (target) {
-          target.setModel(model).catch((e: unknown) => {
+          target.setModel(model).then(() => broadcastSessionList()).catch((e: unknown) => {
             console.error(`[set_model] error: ${e}`);
             sendJson({ type: "error", message: `Failed to set model: ${errorMessage(e) || e}` });
           });
@@ -9522,6 +9525,7 @@ function createConnectionHandler(
           const catalog = getCachedModelCatalog(stored?.backend ?? "claude");
           const change = recordModelChange(targetId, stored?.agentSettings?.model, model, catalog?.models ?? []);
           if (change) sendJson({ ...change });
+          broadcastSessionList();
         } else if (targetId) {
           sendJson({
             type: "error",

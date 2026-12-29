@@ -3,7 +3,7 @@ const crypto = require("node:crypto");
 const os = require("node:os");
 const test = require("node:test");
 require("./test-data-dir");
-const { saveSession, getSession } = require("#server/session-store");
+const { saveSession, getSession, noteSessionModel, updateSessionAgentSettings } = require("#server/session-store");
 const { ClaudeSession } = require("#server/claude-session");
 const { parseServerMessage } = require("#server/server-message");
 
@@ -35,4 +35,18 @@ test("a model picked in a reopened chat before its first turn is saved and shown
   assert.ok(card && card.type === "model_changed");
   assert.equal(card.sessionId, id);
   assert.match(card.content, /to Opus|to opus/);
+});
+
+test("the model that answered is kept until another one is picked", () => {
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  saveSession({ id, title: "Answered", cwd: os.tmpdir(), createdAt: now, lastActive: now, messagePreview: "",
+    agentSettings: { model: "opus" } });
+  noteSessionModel(id, "claude-opus-5-6");
+  // Reopening applies the saved pick again.
+  updateSessionAgentSettings(id, { model: "opus" });
+  updateSessionAgentSettings(id, { effort: "high" });
+  assert.equal(getSession(id)?.model, "claude-opus-5-6");
+  updateSessionAgentSettings(id, { model: "fable" });
+  assert.equal(getSession(id)?.model, undefined);
 });

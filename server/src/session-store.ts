@@ -310,6 +310,8 @@ export function updateSessionAgentSettings(id: string, patch: Partial<AgentSessi
   const sessions = readStore();
   const session = sessions.find((entry) => entry.id === id);
   if (!session) return;
+  // A new pick outdates the model that answered last.
+  if ("model" in patch && patch.model !== session.agentSettings?.model) delete session.model;
   session.agentSettings = {
     ...(session.agentSettings || {}),
     ...patch,
@@ -696,6 +698,14 @@ export function updateSessionActivity(
     if (lastUsage) {
       session.lastUsage = lastUsage;
     }
+  }, "coalesced");
+}
+
+/** Records the model that answered in a chat, so its list row can name it. */
+export function noteSessionModel(id: string, model: string): void {
+  if (loadSessionStore().find((entry) => entry.id === id)?.model === model) return;
+  mutateSessionStore(id, (session) => {
+    session.model = model;
   }, "coalesced");
 }
 

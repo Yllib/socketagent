@@ -2619,6 +2619,12 @@ export interface SessionInfo {
   delegationId?: string;
   /** The user's choice for this session's notifications. See sessionNotifiesUser. */
   notifyUser?: boolean;
+  /**
+   * The model that answered last in this chat, for display. In lists it falls
+   * back to the picked model. Never used to choose a model: a refusal fallback
+   * reports the fallback here.
+   */
+  model?: string;
   /** List only. The backend's own subagents working in this session right now. */
   subagents?: SessionSubagent[];
   /**

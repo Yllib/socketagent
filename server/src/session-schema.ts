@@ -73,6 +73,7 @@ export const sessionInfoSchema = z.object({
   }).passthrough().optional(),
   delegatedBySessionId: optionalText, delegationId: optionalText,
   delegationSupervisorSessionId: optionalText, notifyUser: z.boolean().optional(),
+  model: optionalText,
   subagents: z.array(z.object({
     toolUseId: z.string(), description: z.string(), model: optionalText, parentToolUseId: optionalText,
   } satisfies Shape<SessionSubagent>).passthrough()).optional(),

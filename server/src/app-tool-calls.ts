@@ -14,10 +14,10 @@ import { errorMessage, isRecord } from "./value-guards";
  * Every backend waits for a tool to return before its agent goes on. A call
  * run through here can move to the background: the agent gets a note at once
  * and carries on, the handler keeps working, and its result reaches the
- * agent later as a message starting with <socketagent_tool_result.
+ * agent later in a message with a <socketagent_tool_result> block.
  */
 
-/** Opens a message that carries the result of a call that was moved. The app hides messages starting with <socketagent_tool_. */
+/** The block that carries the result of a call that was moved. */
 const RESULT_TAG = "socketagent_tool_result";
 const INTERRUPTED_TAG = "socketagent_tool_interrupted";
 const MOVED_TAG = "socketagent_tool_moved";
@@ -105,11 +105,20 @@ function shortInput(input: Record<string, unknown>): string {
   return json.length > 300 ? `${json.slice(0, 300)}...` : json;
 }
 
+/**
+ * A message about [tool] for the agent only. Its card already shows the user
+ * all of this, and apps released before background calls hide a message only
+ * when it starts with "[Monitor: ".
+ */
+function agentNote(tag: string, tool: string, body: string): string {
+  return `[Monitor: ${tool} call]\n<${tag} tool="${tool}">\n${body}\n</${tag}>`;
+}
+
 function resultMessage(tool: string, input: string, body: string): string {
   const cut = body.length > MAX_RESULT_CHARS
     ? `${body.slice(0, MAX_RESULT_CHARS)}\n\n(${body.length - MAX_RESULT_CHARS} more characters are left out.)`
     : body;
-  return `<${RESULT_TAG} tool="${tool}">\nYour ${tool} call that moved to the background is done. This is not a message from the user.\nInput: ${input}\n\n${cut}\n</${RESULT_TAG}>`;
+  return agentNote(RESULT_TAG, tool, `Your ${tool} call that moved to the background is done. This is not a message from the user.\nInput: ${input}\n\n${cut}`);
 }
 
 /**
@@ -118,12 +127,12 @@ function resultMessage(tool: string, input: string, body: string): string {
  * and says which in the call's result, so this defers to that.
  */
 export function interruptedToolMessage(tool: string): string {
-  return `<${INTERRUPTED_TAG} tool="${tool}">\nThe user interrupted your ${tool} call so you can carry on. Unless its result says it moved to the background, it was dropped and may have partly finished. Do not repeat it unless the user asks.\n</${INTERRUPTED_TAG}>`;
+  return agentNote(INTERRUPTED_TAG, tool, `The user interrupted your ${tool} call so you can carry on. Unless its result says it moved to the background, it was dropped and may have partly finished. Do not repeat it unless the user asks.`);
 }
 
 /** What the agent hears when the user moves one of its CLI's own commands to the background. */
 export function movedCommandMessage(tool: string): string {
-  return `<${MOVED_TAG} tool="${tool}">\nThe user moved your ${tool} command to the background so you can carry on. It is still running. Its output arrives in this chat as a message starting with <${RESULT_TAG}. Do not run it again, and do not wait or poll for it.\n</${MOVED_TAG}>`;
+  return agentNote(MOVED_TAG, tool, `The user moved your ${tool} command to the background so you can carry on. It is still running. Its output arrives in this chat in a <${RESULT_TAG}> block. Do not run it again, and do not wait or poll for it.`);
 }
 
 /** The tool card's ID, as Claude and Codex send it with each call. Gemini sends none. */
@@ -175,7 +184,7 @@ export class AppToolCalls {
       return {
         content: [{
           type: "text",
-          text: `This ${tool} call moved to the background so you can carry on, usually because the user wrote to you. It is still running. Its result arrives in this chat as a message starting with <${RESULT_TAG}. Do not repeat the call, and do not wait or poll for it.`,
+          text: `This ${tool} call moved to the background so you can carry on, usually because the user wrote to you. It is still running. Its result arrives in this chat in a <${RESULT_TAG}> block. Do not repeat the call, and do not wait or poll for it.`,
         }],
       };
     } finally {

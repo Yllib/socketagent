@@ -97,7 +97,7 @@ test("a command moved to the background keeps its thread subscription and sends 
   f.s.handleAppServerNotification("item/completed", { threadId: f.s.threadId, item: { ...item, status: "completed", exitCode: 0, aggregatedOutput: "PINEAPPLE" } });
   await f.s.refreshBackgroundTerminals();
   assert.equal(reports.length, 1);
-  assert.match(reports[0], /^<socketagent_tool_result tool="Bash">[\s\S]*PINEAPPLE/);
+  assert.match(reports[0], /^\[Monitor: Bash call\]\n<socketagent_tool_result tool="Bash">[\s\S]*PINEAPPLE/);
   assert.equal(unsubscribed, 1);
 });
 

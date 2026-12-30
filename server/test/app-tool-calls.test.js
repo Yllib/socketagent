@@ -98,7 +98,7 @@ test("a moved call frees the agent, then finishes its card and reports the resul
   assert.partialDeepStrictEqual(sent, [{ type: "tool_result", output: "PINEAPPLE", ...card }]);
   assert.partialDeepStrictEqual(history, [{ role: "tool_result", toolOutput: "PINEAPPLE", ...card }]);
   assert.equal(reports.length, 1);
-  assert.match(reports[0].text, /^<socketagent_tool_result tool="Computers">[^]*sleep 60[^]*PINEAPPLE/);
+  assert.match(reports[0].text, /^\[Monitor: Computers call\]\n<socketagent_tool_result tool="Computers">[^]*sleep 60[^]*PINEAPPLE/);
 });
 
 test("the result waits for the note, so the card cannot stay open", async () => {

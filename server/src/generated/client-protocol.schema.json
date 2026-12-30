@@ -1008,6 +1008,40 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "connection_log"
+            },
+            "entries": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "at": {
+                    "type": "number"
+                  },
+                  "event": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "at",
+                  "event"
+                ]
+              }
+            },
+            "commandId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "entries",
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "list_sessions"
             },
             "commandId": {

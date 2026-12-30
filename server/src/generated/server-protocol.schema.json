@@ -4195,6 +4195,17 @@
         "uploadAckVersion": {
           "type": "number"
         },
+        "connectionLog": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "version"
+          ]
+        },
         "secretManagement": {
           "type": "object",
           "properties": {

@@ -145,6 +145,7 @@ import { createClaudeAuthRequest, exchangeClaudeAuthCode, ClaudeAuthRequest } fr
 import { deleteHtmlPlan, deleteHtmlPlansForSession, diffHtmlPlanRevisions, getHtmlPlanRevision, listHtmlPlanRevisions, listHtmlPlans, renameHtmlPlan, rollbackHtmlPlan } from "./html-plan-store";
 import { HardAbortCoordinator, type AbortableSession } from "./hard-abort";
 import { ControlMessageScheduler, controlMessageQueueScope } from "./control-message-scheduler";
+import { connectionLogLines } from "./connection-log";
 import { SessionInstanceRegistry } from "./session-instance-registry";
 import { SessionAutomationLockedError, SessionAutomationLockStore } from "./session-automation-lock";
 import {
@@ -1772,6 +1773,7 @@ function serverCapabilitiesPayload(
     },
     uploadAckVersion: UPLOAD_ACK_VERSION,
     commandReceiptVersion: 1,
+    connectionLog: { version: 1 },
     views: { version: 2 },
     terminal: true,
     secretManagement: { version: 1 },
@@ -6662,6 +6664,13 @@ function createConnectionHandler(
         break;
       }
 
+      case "connection_log": {
+        const sender = relayPeerKeyForMessage(msg);
+        const device = (sender && deviceRegistry.get(sender)?.name) || peerId || "direct";
+        for (const line of connectionLogLines(device, msg.entries)) console.log(line);
+        break;
+      }
+
       case "client_event_error": {
         console.error(
           `[ClientEventError] session=${msg.sessionId || ""}`
@@ -7536,6 +7545,11 @@ function createConnectionHandler(
           if (peerId && transport.sendReply) transport.sendReply(peerId, json);
           else transport.send(json);
         }, parsed);
+        // A fresh subscription gets the list as last known, then the changes
+        // from chats that Codex or Claude Code saved on their own.
+        if (parsed.reset && parsed.add?.some((add) => add.view === "sessions")) {
+          refreshNativeSessionListInBackground("view_set");
+        }
         break;
       }
 

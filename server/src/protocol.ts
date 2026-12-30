@@ -520,6 +520,17 @@ export interface ClientEventErrorMessage {
   message: string;
 }
 
+/**
+ * What the app's connection to this computer did lately: dials, closes, route
+ * changes, trips to the background. The computer prints it in its own log, so
+ * a slow connect can be read from both ends.
+ */
+export interface ConnectionLogMessage {
+  type: "connection_log";
+  /** `at` is the app's clock, in milliseconds since 1970. */
+  entries: { at: number; event: string }[];
+}
+
 export interface ListSessionsMessage {
   type: "list_sessions";
 }
@@ -1804,6 +1815,7 @@ export type ClientMessage = { commandId?: string } & (
   | ResumeSessionMessage
   | SessionEventAckMessage
   | ClientEventErrorMessage
+  | ConnectionLogMessage
   | ListSessionsMessage
   | GetServerSettingsMessage
   | SetCodexDriverMessage
@@ -2741,6 +2753,10 @@ export interface ServerCapabilitiesMessage {
     bulk: boolean;
   };
   uploadAckVersion?: number;
+  /** Present when this computer takes `connection_log`. */
+  connectionLog?: {
+    version: number;
+  };
   secretManagement?: {
     version: number;
   };

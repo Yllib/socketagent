@@ -6,6 +6,7 @@ export type ControlMessageShape = {
 export type ControlMessageQueueScope =
   | { kind: "priority" }
   | { kind: "concurrent" }
+  | { kind: "views" }
   | { kind: "session"; sessionId: string }
   | { kind: "connection"; sessionId?: string };
 
@@ -17,6 +18,9 @@ const PRIORITY_MESSAGE_TYPES = new Set([
 // connection's selected session. They can respond while a resume or prompt is
 // starting instead of waiting behind it.
 const CONCURRENT_READ_MESSAGE_TYPES = new Set([
+  "computer_link_list",
+  "connection_log",
+  "device_list",
   "get_model_catalog",
   "get_scheduled_task_runs",
   "get_push_registration",
@@ -54,6 +58,9 @@ export function controlMessageQueueScope(
   const type = typeof message.type === "string" ? message.type : "";
   if (PRIORITY_MESSAGE_TYPES.has(type)) return { kind: "priority" };
   if (CONCURRENT_READ_MESSAGE_TYPES.has(type)) return { kind: "concurrent" };
+  // Views read stored data, not the open chat, so the session list need not
+  // wait for a chat to open. Their set versions still have to arrive in order.
+  if (type === "view_set") return { kind: "views" };
   const sessionId = typeof message.sessionId === "string"
     ? message.sessionId.trim()
     : "";
@@ -74,12 +81,21 @@ export function controlMessageQueueScope(
  */
 export class ControlMessageScheduler {
   private connectionTail: Promise<void> = Promise.resolve();
+  private viewsTail: Promise<void> = Promise.resolve();
   private readonly sessionTails = new Map<string, Promise<void>>();
 
   run<T>(message: ControlMessageShape, operation: () => Promise<T>): Promise<T> {
     const scope = controlMessageQueueScope(message);
     if (scope.kind === "priority" || scope.kind === "concurrent") {
       return Promise.resolve().then(operation);
+    }
+    if (scope.kind === "views") {
+      const result = this.viewsTail.then(operation);
+      this.viewsTail = result.then(
+        () => undefined,
+        () => undefined,
+      );
+      return result;
     }
     if (scope.kind === "connection") {
       const sessionTail = scope.sessionId
@@ -119,6 +135,7 @@ export class ControlMessageScheduler {
 
   reset(): void {
     this.connectionTail = Promise.resolve();
+    this.viewsTail = Promise.resolve();
     this.sessionTails.clear();
   }
 }

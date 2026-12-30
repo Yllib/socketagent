@@ -10,7 +10,8 @@ import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
 import * as zlib from "zlib";
-import { execFileSync } from "child_process";
+import { execFile, execFileSync } from "child_process";
+import { isDeepStrictEqual, promisify } from "util";
 import {
   listSessions as sdkListSessions,
   renameSession as sdkRenameSession,
@@ -57,6 +58,8 @@ import {
   type TranscriptSearchHit,
   transcriptDatabase,
 } from "./transcript-database";
+
+const execFileAsync = promisify(execFile);
 
 const STORE_DIR = socketAgentDataPath();
 const STORE_FILE = path.join(STORE_DIR, "sessions.json");
@@ -176,8 +179,17 @@ let sessionStoreCache: SessionInfo[] | undefined;
 let pendingSessionStoreSnapshot: SessionInfo[] | undefined;
 let sessionStoreFlushTimer: ReturnType<typeof setTimeout> | undefined;
 
+/**
+ * Copies every session. The saved context usage is most of the store's bytes
+ * and is only ever replaced whole, so the copies share it.
+ */
 function cloneSessions(sessions: SessionInfo[]): SessionInfo[] {
-  return structuredClone(sessions);
+  return sessions.map((session) => {
+    const { lastContextUsage, ...rest } = session;
+    const copy: SessionInfo = structuredClone(rest);
+    if (lastContextUsage) copy.lastContextUsage = lastContextUsage;
+    return copy;
+  });
 }
 
 function loadSessionStore(): SessionInfo[] {
@@ -227,7 +239,12 @@ function writeStore(
   mode: "immediate" | "coalesced" = "immediate",
 ): void {
   sessionStoreCache = cloneSessions(sessions);
-  pendingSessionStoreSnapshot = sessionStoreCache;
+  persistSessionStore(sessionStoreCache, mode);
+}
+
+/** Writes the live store to disk, now or with the next coalesced flush. */
+function persistSessionStore(live: SessionInfo[], mode: "immediate" | "coalesced"): void {
+  pendingSessionStoreSnapshot = live;
   if (mode === "coalesced") {
     scheduleSessionStoreFlush();
     return;
@@ -261,16 +278,7 @@ function mutateSessionStore(
   if (!session) return false;
   mutate(session);
   notifySessionInfoChanged(sessionId);
-  pendingSessionStoreSnapshot = sessions;
-  if (mode === "coalesced") {
-    scheduleSessionStoreFlush();
-  } else {
-    if (sessionStoreFlushTimer) {
-      clearTimeout(sessionStoreFlushTimer);
-      sessionStoreFlushTimer = undefined;
-    }
-    flushSessionStore();
-  }
+  persistSessionStore(sessions, mode);
   return true;
 }
 
@@ -287,14 +295,15 @@ export function saveSession(
   session: SessionInfo,
   mode: "immediate" | "coalesced" = "immediate",
 ): void {
-  const sessions = readStore();
+  const sessions = loadSessionStore();
+  const saved = structuredClone(session);
   const idx = sessions.findIndex((s) => s.id === session.id);
   if (idx >= 0) {
-    sessions[idx] = session;
+    sessions[idx] = saved;
   } else {
-    sessions.push(session);
+    sessions.push(saved);
   }
-  writeStore(sessions, mode);
+  persistSessionStore(sessions, mode);
   notifySessionInfoChanged(session.id);
 }
 
@@ -306,27 +315,34 @@ export function getSession(id: string): SessionInfo | undefined {
 // Redaction checks a chat's project before scrubbing a short project secret.
 setRedactionSessionCwdLookup((id) => loadSessionStore().find((entry) => entry.id === id)?.cwd);
 
+/**
+ * Saves changed agent settings. Reopening a chat applies its saved settings
+ * again one by one, so a patch that changes nothing writes nothing.
+ */
 export function updateSessionAgentSettings(id: string, patch: Partial<AgentSessionSettings>): void {
-  const sessions = readStore();
-  const session = sessions.find((entry) => entry.id === id);
-  if (!session) return;
-  // A new pick outdates the model that answered last.
-  if ("model" in patch && patch.model !== session.agentSettings?.model) delete session.model;
-  session.agentSettings = {
-    ...(session.agentSettings || {}),
-    ...patch,
-  };
-  writeStore(sessions);
-  notifySessionInfoChanged(id);
+  const current = loadSessionStore().find((entry) => entry.id === id);
+  if (!current) return;
+  const next = { ...current.agentSettings, ...structuredClone(patch) };
+  if (isDeepStrictEqual(withoutUndefined(next), withoutUndefined(current.agentSettings ?? {}))) return;
+  mutateSessionStore(id, (session) => {
+    // A new pick outdates the model that answered last.
+    if ("model" in patch && patch.model !== session.agentSettings?.model) delete session.model;
+    session.agentSettings = next;
+  });
+}
+
+/** Drops keys set to undefined, which the stored JSON does not keep either. */
+function withoutUndefined(settings: Partial<AgentSessionSettings>): object {
+  const entries: [string, unknown][] = Object.entries(settings);
+  return Object.fromEntries(entries.filter(([, value]) => value !== undefined));
 }
 
 /** Clear a transferred handoff only after the destination accepted it. */
 export function clearSessionPendingHandoffContext(id: string): void {
-  const sessions = readStore();
-  const session = sessions.find((entry) => entry.id === id);
-  if (!session?.pendingHandoffContext) return;
-  delete session.pendingHandoffContext;
-  writeStore(sessions);
+  if (!loadSessionStore().find((entry) => entry.id === id)?.pendingHandoffContext) return;
+  mutateSessionStore(id, (session) => {
+    delete session.pendingHandoffContext;
+  });
 }
 
 export function deleteSession(id: string): void {
@@ -4512,17 +4528,27 @@ function mergeClaudeNativeSession(existing: SessionInfo, nativeSession: SessionI
   });
 }
 
+/** Whether Codex itself keeps this chat's thread, so archiving it there removes it here. */
+function isTrackedCodexThread(session: SessionInfo): boolean {
+  return session.backend === "codex" && session.codexDriver === "app-server" && !session.contextClearedAt;
+}
+
 export async function listSessionsWithNativeCodex(useCache = true): Promise<SessionInfo[]> {
-  const stored = listSessions();
   let native: SessionInfo[];
   try {
     native = await listCodexNativeSessionsFromAppServer(useCache);
   } catch (err: unknown) {
     console.warn(`[CodexThreads] native session list failed: ${errorMessage(err)}`);
-    return stored.map(withCachedTurnCount);
+    return listSessions().map(withCachedTurnCount);
   }
 
   const nativeById = new Map(native.map((s) => [s.id, s]));
+  const archivedInCodex = native.length > 0
+    && loadSessionStore().some((session) => !nativeById.has(session.id) && isTrackedCodexThread(session))
+    ? await archivedCodexThreadIds()
+    : new Set<string>();
+  // Read after the waits above, so a chat saved meanwhile is in the list.
+  const stored = listSessions();
   const merged: SessionInfo[] = [];
   for (const session of stored) {
     const nativeSession = nativeById.get(session.id);
@@ -4548,14 +4574,7 @@ export async function listSessionsWithNativeCodex(useCache = true): Promise<Sess
       continue;
     }
 
-    if (
-      native.length > 0
-      &&
-      session.backend === "codex"
-      && session.codexDriver === "app-server"
-      && !session.contextClearedAt
-      && isCodexThreadArchived(session.id)
-    ) {
+    if (isTrackedCodexThread(session) && archivedInCodex.has(session.id)) {
       deleteSession(session.id);
       console.log(`[CodexThreads] Removed archived native Codex session ${session.id} from SocketAgent store`);
       continue;
@@ -5167,6 +5186,27 @@ function findCodexRolloutPathFromStateDb(sessionId: string): string | null {
     return typeof rolloutPath === "string" && rolloutPath && fs.existsSync(rolloutPath) ? rolloutPath : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Every thread archived in Codex, read in one query that does not block the
+ * server. Empty when the database is missing or cannot be read.
+ */
+export async function archivedCodexThreadIds(): Promise<ReadonlySet<string>> {
+  const dbPath = path.join(process.env.HOME || os.homedir(), ".codex", "state_5.sqlite");
+  if (!fs.existsSync(dbPath)) return new Set();
+  try {
+    const { stdout } = await execFileAsync("sqlite3", [dbPath, "SELECT id FROM threads WHERE archived = 1;"], {
+      encoding: "utf8",
+      timeout: 5000,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true,
+    });
+    return new Set(stdout.split(/\r?\n/).filter(Boolean));
+  } catch (err: unknown) {
+    console.warn(`[CodexArchive] failed to list archived threads: ${errorMessage(err)}`);
+    return new Set();
   }
 }
 

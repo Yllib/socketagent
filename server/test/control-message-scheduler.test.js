@@ -185,3 +185,33 @@ test("a rejected operation does not poison its session queue", async () => {
   await assert.rejects(failed, expected);
   assert.equal(await recovered, "continued");
 });
+
+test("views keep their own order and do not wait for a chat to open", async () => {
+  const scheduler = new ControlMessageScheduler();
+  const gate = deferred();
+  /** @type {string[]} */
+  const events = [];
+
+  const resume = scheduler.run({ type: "resume_session", sessionId: "a" }, async () => {
+    events.push("resume:start");
+    await gate.promise;
+    events.push("resume:end");
+  });
+  const first = scheduler.run({ type: "view_set" }, async () => {
+    await nextTurn();
+    events.push("views:1");
+  });
+  const second = scheduler.run({ type: "view_set" }, async () => {
+    events.push("views:2");
+  });
+  const grants = scheduler.run({ type: "project_board_grants" }, async () => {
+    events.push("grants");
+  });
+
+  await Promise.all([first, second]);
+  assert.deepEqual(events, ["resume:start", "views:1", "views:2"]);
+
+  gate.resolve();
+  await Promise.all([resume, grants]);
+  assert.deepEqual(events, ["resume:start", "views:1", "views:2", "resume:end", "grants"]);
+});

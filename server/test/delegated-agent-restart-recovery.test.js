@@ -31,7 +31,7 @@ function record(overrides = {}) {
 }
 
 test("recovers the real child completion after a detached restart continuation", () => {
-  const recovery = findUntrackedDelegatedRestartContinuation(record(), [
+  const recovery = findUntrackedDelegatedRestartContinuation(record(), () => [
     { role: "assistant", content: "[Server restart complete.]", timestamp: "2026-08-04T10:02:00.000Z" },
     { role: "user", content: "[System: The server restart completed successfully (3s). Continue where you left off.]", timestamp: "2026-08-04T10:02:03.000Z" },
     { role: "assistant", content: "Still working", timestamp: "2026-08-04T10:03:00.000Z" },
@@ -47,7 +47,7 @@ test("recovers the real child completion after a detached restart continuation",
   });
 });
 test("reattaches an in-progress restart continuation to the delegation", () => {
-  const recovery = findUntrackedDelegatedRestartContinuation(record(), [
+  const recovery = findUntrackedDelegatedRestartContinuation(record(), () => [
     { role: "user", content: "[System: The server restart completed successfully (4s). Continue where you left off.]", timestamp: "2026-08-04T10:02:03.000Z" },
     { role: "assistant", content: "Still working", timestamp: "2026-08-04T10:03:00.000Z" },
   ]);
@@ -73,6 +73,25 @@ test("does not duplicate a tracked or stopped continuation", () => {
       startedAt: "2026-08-04T10:02:03.000Z",
       status: "running",
     }],
-  }), history), undefined);
-  assert.equal(findUntrackedDelegatedRestartContinuation(record({ status: "stopped" }), history), undefined);
+  }), () => history), undefined);
+  assert.equal(findUntrackedDelegatedRestartContinuation(record({ status: "stopped" }), () => history), undefined);
+});
+
+test("reads only what follows the last tracked run, and nothing for a helper that cannot qualify", () => {
+  /** @type {string[]} */
+  const reads = [];
+  /** @param {string} timestamp */
+  const historySince = (timestamp) => {
+    reads.push(timestamp);
+    return [];
+  };
+
+  assert.equal(findUntrackedDelegatedRestartContinuation(record({ status: "stopped" }), historySince), undefined);
+  assert.equal(findUntrackedDelegatedRestartContinuation(record({
+    runs: [{ ...record().runs[0], status: "running" }],
+  }), historySince), undefined);
+  assert.deepEqual(reads, []);
+
+  assert.equal(findUntrackedDelegatedRestartContinuation(record(), historySince), undefined);
+  assert.deepEqual(reads, ["2026-08-04T10:02:00.000Z"]);
 });

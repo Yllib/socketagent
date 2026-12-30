@@ -30,10 +30,14 @@ function isFinalAssistant(entry: HistoryEntry): boolean {
  * delegation registry. Older servers resumed the native child session but
  * detached that continuation from its delegation, so its real completion
  * could never wake the supervisor.
+ *
+ * `historySince` reads the child's entries from a time on. It runs only for a
+ * record that can have such a continuation: a start checks every helper ever
+ * made, and whole transcripts there froze the server for many seconds.
  */
 export function findUntrackedDelegatedRestartContinuation(
   record: DelegatedAgentRecord,
-  history: HistoryEntry[],
+  historySince: (timestamp: string) => HistoryEntry[],
 ): DelegatedRestartContinuation | undefined {
   if (record.status === "stopped") return undefined;
   if (record.runs.some((run) => run.status === "running" || run.status === "starting")) {
@@ -48,6 +52,7 @@ export function findUntrackedDelegatedRestartContinuation(
     ),
     0,
   );
+  const history = historySince(new Date(trackedThrough).toISOString());
   const restartPrompt = [...history].reverse().find((entry) =>
     entry.role === "user"
     && entry.content.startsWith(RESTART_CONTINUATION_PREFIX)

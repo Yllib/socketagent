@@ -67,6 +67,14 @@ function slowTool() {
 const textOf = (result) => result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
 /** @returns {Promise<void>} */
 const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+/**
+ * Waits for a moved call to finish, however busy the machine is.
+ * @param {{backgroundCount: number}} calls
+ */
+async function finished(calls) {
+  for (let tries = 0; calls.backgroundCount > 0 && tries < 250; tries++) await settled();
+  await settled();
+}
 const claude = { _meta: { "claudecode/toolUseId": "t1" } };
 
 test("a call that is left alone returns its result to the agent", async () => {
@@ -92,7 +100,7 @@ test("a moved call frees the agent, then finishes its card and reports the resul
   assert.equal(tool.stopped(), false);
 
   tool.finish("PINEAPPLE");
-  await settled();
+  await finished(calls);
   assert.equal(calls.backgroundCount, 0);
   const card = { toolUseId: "t1", backgroundPending: false };
   assert.partialDeepStrictEqual(sent, [{ type: "tool_result", output: "PINEAPPLE", ...card }]);
@@ -111,7 +119,7 @@ test("the result waits for the note, so the card cannot stay open", async () => 
   await settled();
   assert.equal(sent.length, 0);
   calls.isNote("t1");
-  await settled();
+  await finished(calls);
   assert.equal(sent.length, 1);
 });
 
@@ -124,8 +132,7 @@ test("an image in a late result reaches the card, and the agent gets its path", 
   calls.background("t1");
   await running;
   calls.isNote("t1");
-  await settled();
-  await settled();
+  await finished(calls);
   const image = sent.find((message) => message.type === "tool_image");
   assert.ok(image?.type === "tool_image" && image.filePath && fs.existsSync(image.filePath));
   assert.ok(reports[0].text.includes(image.filePath));

@@ -4782,10 +4782,11 @@ function reattachUntrackedDelegatedRestartContinuation(
   record: DelegatedAgentRecord,
   allowRunningRecovery: boolean,
 ): { record: DelegatedAgentRecord; run: DelegatedAgentRun } | undefined {
-  if (!record.childSessionId || record.relation === "watch") return undefined;
+  const childSessionId = record.childSessionId;
+  if (!childSessionId || record.relation === "watch") return undefined;
   const recovery = findUntrackedDelegatedRestartContinuation(
     record,
-    getHistory(record.childSessionId),
+    (timestamp) => getHistorySince(childSessionId, timestamp),
   );
   if (!recovery || (recovery.status === "running" && !allowRunningRecovery)) {
     return undefined;
@@ -4816,8 +4817,12 @@ function reattachUntrackedDelegatedRestartContinuation(
   return { record: recovered, run: recoveredRun };
 }
 
-function recoverUntrackedDelegatedRestartContinuations(): void {
-  for (const record of listDelegatedAgents()) {
+/** Checks every helper, letting connects and turns run between them. */
+async function recoverUntrackedDelegatedRestartContinuations(): Promise<void> {
+  for (const { delegationId } of listDelegatedAgents()) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const record = getDelegatedAgent(delegationId);
+    if (!record) continue;
     reattachUntrackedDelegatedRestartContinuation(
       record,
       record.status === "running" || record.status === "starting",
@@ -4846,9 +4851,15 @@ function recoverInterruptedDelegatedAgentRuns(): void {
 const delegatedReportRetryTimer = setInterval(() => retryPendingDelegatedAgentReports(true), 15_000);
 delegatedReportRetryTimer.unref?.();
 setTimeout(() => {
-  recoverUntrackedDelegatedRestartContinuations();
-  recoverInterruptedDelegatedAgentRuns();
-  retryPendingDelegatedAgentReports();
+  // Continuations first: a helper that got its run back is not an interrupted one.
+  void recoverUntrackedDelegatedRestartContinuations()
+    .catch((error: unknown) => {
+      console.error(`[DelegatedAgent] Restart check failed: ${errorMessage(error)}`);
+    })
+    .then(() => {
+      recoverInterruptedDelegatedAgentRuns();
+      retryPendingDelegatedAgentReports();
+    });
 }, 2_000).unref?.();
 
 function getStoredCodexDriver(sessionInfo: SessionInfo | undefined): CodexDriver | undefined {

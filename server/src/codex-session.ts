@@ -82,11 +82,11 @@ import type {
 } from "./delegated-agent-types";
 import { registerCodexAppMcp, SOCKETAGENT_APP_TOOLS, socketAgentAppToolNames } from "./codex-app-mcp";
 import {
-  boardToolset,
+  chatToolset,
   commitBoardTurn,
   forgetBoardDelivery,
   prepareBoardTurn,
-  type BoardToolset,
+  type ChatToolset,
   type BoardTurn,
 } from "./project-board-tool";
 import { buildSocketAgentIntegrationInstructions } from "./socketagent-instructions";
@@ -797,8 +797,8 @@ export class CodexSession {
   public _delegationSupervisorSessionId?: string;
   /** A new child's parent board project, used until the child has a session ID. */
   public projectBoardHint: string | null = null;
-  /** Board tools of the current MCP registration; Codex reads a server's tools once per process. */
-  private appServerBoardTools: BoardToolset | null = null;
+  /** Optional tools of the current MCP registration; Codex reads a server's tools once per process. */
+  private appServerToolset: ChatToolset | null = null;
   private sessionId: string | null = null; // SocketAgent session id (= codex thread_id)
   private threadId: string | null = null;  // codex thread_id (for resume)
   private appServer: CodexAppServerClient | null = null;
@@ -3314,7 +3314,7 @@ export class CodexSession {
 
     try {
       await this.resetInvalidatedAppServerAuthentication();
-      const boardTurn = await this.prepareBoardTools(resumeTarget || this.sessionId || "");
+      const boardTurn = await this.prepareToolset(resumeTarget || this.sessionId || "");
       await this.ensureAppServer();
 
       // Current app-server versions require model on turn/start. A new session
@@ -3511,18 +3511,18 @@ export class CodexSession {
   }
 
   /**
-   * Pulls the chat's board and, when a grant changed its board tools since
+   * Pulls the chat's board and, when its optional tools changed since
    * the app-server started, stops the idle app-server so the next one reads
    * the new tool list. Background terminals and subagents end with their
    * process, so a chat running them keeps the old tools until they finish.
    */
-  private async prepareBoardTools(sessionId: string): Promise<BoardTurn> {
+  private async prepareToolset(sessionId: string): Promise<BoardTurn> {
     const turn = await prepareBoardTurn(sessionId, this.projectBoardHint, null);
-    const tools = boardToolset(sessionId, this.projectBoardHint);
+    const tools = chatToolset(sessionId, this.projectBoardHint);
     const otherWork = this.backgroundTerminals.size > 0 || this.hasRunningSubagents || this._isCompacting
       || this.pendingQuestions.size > 0;
-    if (this.appServer && this.appServerBoardTools && !otherWork
-      && JSON.stringify(tools) !== JSON.stringify(this.appServerBoardTools)) {
+    if (this.appServer && this.appServerToolset && !otherWork
+      && JSON.stringify(tools) !== JSON.stringify(this.appServerToolset)) {
       await this.stopAppServerClient();
     }
     return turn;
@@ -3858,7 +3858,7 @@ export class CodexSession {
     if (this.appServerMcpRegistration) {
       this.appServerMcpRegistration.unregister();
       this.appServerMcpRegistration = null;
-      this.appServerBoardTools = null;
+      this.appServerToolset = null;
     }
     if (!client) return;
     let stopped = false;
@@ -3977,8 +3977,8 @@ export class CodexSession {
 
   private appServerConfig(): Record<string, JsonValue> {
     if (!this.appServerMcpRegistration) {
-      this.appServerBoardTools = this.currentBoardTools();
-      this.appServerMcpRegistration = registerCodexAppMcp(this.createAppToolContext(), this.appServerBoardTools);
+      this.appServerToolset = this.currentToolset();
+      this.appServerMcpRegistration = registerCodexAppMcp(this.createAppToolContext(), this.appServerToolset);
     }
     const mcpUrl = this.buildCodexMcpUrl(this.appServerMcpRegistration.token);
     return {
@@ -4187,8 +4187,8 @@ export class CodexSession {
     this._pendingUserPrompt = null;
   }
 
-  private currentBoardTools(): BoardToolset {
-    return boardToolset(this.sessionId || this.threadId || this._resumeSessionId || "", this.projectBoardHint);
+  private currentToolset(): ChatToolset {
+    return chatToolset(this.sessionId || this.threadId || this._resumeSessionId || "", this.projectBoardHint);
   }
 
   private createAppToolContext(): AppToolContext {
@@ -6787,7 +6787,7 @@ export class CodexSession {
 
     parts.push(buildSocketAgentIntegrationInstructions({
       mcpServerName: "socketagent_app",
-      toolNames: socketAgentAppToolNames(this.appServerBoardTools ?? this.currentBoardTools()),
+      toolNames: socketAgentAppToolNames(this.appServerToolset ?? this.currentToolset()),
       secureInventory: secureInputInventoryForAgent(this.sessionId || undefined, this.cwd),
       discoverMissingTools: true,
     }));

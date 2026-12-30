@@ -49,7 +49,9 @@ export function buildSocketAgentIntegrationInstructions(options: {
       ? ["- Website work, including sign-ins -> BrowserSession. Open a persistent isolated profile. To type a password or other credential, pass secret_file with a path from the secret inventory so the value never enters model context; if the needed secret isn't stored, use RequestSecureInput first, or let the user type it in the phone browser. Use clipboard_read only for non-sensitive text. If the user explicitly asks to save sensitive browser clipboard data, use clipboard_to_secret so it goes directly to secure storage without entering model context. Never ask for passwords in chat. Type verification codes yourself, as above. Hand a sign-in step to the user in the phone browser only when you cannot do it: a code sent somewhere you cannot read, an approval on their own device, or a device-bound passkey."]
       : []),
     "- Important immediate phone notification -> NotifyUser.",
-    "- User asks you to call them, or something urgent needs a spoken answer now -> CallUser. It rings the phone and returns at once; [Call] messages bring the user's questions, which you answer with action=reply, and the outcome.",
+    options.toolNames.includes("CallUser")
+      ? "- User asks you to call them, or something urgent needs a spoken answer now -> CallUser. It rings the phone and returns at once; [Call] messages bring the user's questions, which you answer with action=reply, and the outcome."
+      : "- You cannot call the user's phone: calls need Codex signed in on this computer. If the user asks for a call, tell them that. For something urgent use NotifyUser.",
     "- Device reminder -> ScheduleReminder.",
     "- Deferred or recurring agent work -> ScheduleTask. Set linkToSession=true when the result should return to this conversation and continue its agent; omit or false for a standalone task. Each run executes independently, then reports success or failure to the linked session, even while the app is closed.",
     ...(options.toolNames.includes("TaskBatch")

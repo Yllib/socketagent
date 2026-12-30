@@ -14,6 +14,7 @@ const {
   commitBoardTurn,
   forgetBoardDelivery,
   handleProjectBoardTool,
+  chatToolset,
   prepareBoardTurn,
 } = require("#server/project-board-tool");
 const { socketAgentAppToolNames } = require("#server/codex-app-mcp");
@@ -673,9 +674,35 @@ test("an intake item that does not open or parse is claimed with an error and ma
   assert.equal(ids.filter((recordId) => recordId.startsWith("card.")).length, 0);
 });
 
+test("agents get CallUser only where Codex is signed in, and are told why otherwise", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "socketagent-codex-home-"));
+  const previousHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    setProjectBoardStore(new ProjectBoardStore({ dataDir: home, relayUrl: undefined }));
+    const signedOut = chatToolset("chat-a", null);
+    assert.equal(signedOut.callUser, false);
+    assert.ok(!socketAgentAppToolNames(signedOut).includes("CallUser"));
+    const told = buildSocketAgentIntegrationInstructions({ mcpServerName: "app", toolNames: socketAgentAppToolNames(signedOut), secureInventory: "" });
+    assert.match(told, /calls need Codex signed in on this computer/);
+    assert.doesNotMatch(told, /-> CallUser/);
+
+    fs.mkdirSync(path.join(home, ".codex"));
+    fs.writeFileSync(path.join(home, ".codex", "auth.json"), JSON.stringify({ tokens: { access_token: "x" } }));
+    const signedIn = chatToolset("chat-a", null);
+    assert.equal(signedIn.callUser, true);
+    const guidance = buildSocketAgentIntegrationInstructions({ mcpServerName: "app", toolNames: socketAgentAppToolNames(signedIn), secureInventory: "" });
+    assert.match(guidance, /-> CallUser/);
+    assert.doesNotMatch(guidance, /calls need Codex signed in/);
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  }
+});
+
 test("board chats get ProjectBoard in place of TaskBatch, unless there is no relay", async () => {
-  assert.deepEqual(socketAgentAppToolNames({ projectBoard: true, taskBatch: false }).filter((name) => ["TaskBatch", "ProjectBoard"].includes(name)), ["ProjectBoard"]);
-  assert.deepEqual(socketAgentAppToolNames({ projectBoard: false, taskBatch: true }).filter((name) => ["TaskBatch", "ProjectBoard"].includes(name)), ["TaskBatch"]);
+  assert.deepEqual(socketAgentAppToolNames({ projectBoard: true, taskBatch: false, callUser: true }).filter((name) => ["TaskBatch", "ProjectBoard"].includes(name)), ["ProjectBoard"]);
+  assert.deepEqual(socketAgentAppToolNames({ projectBoard: false, taskBatch: true, callUser: true }).filter((name) => ["TaskBatch", "ProjectBoard"].includes(name)), ["TaskBatch"]);
   const guidance = buildSocketAgentIntegrationInstructions({ mcpServerName: "app", toolNames: ["ProjectBoard"], secureInventory: "" });
   assert.match(guidance, /-> ProjectBoard/);
   assert.doesNotMatch(guidance, /-> TaskBatch/);

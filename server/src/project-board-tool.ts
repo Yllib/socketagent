@@ -1,6 +1,7 @@
 import { createHash } from "crypto";
 import { z } from "zod";
 import type { McpTextResult } from "./app-tool-handlers";
+import { readCodexAuthState } from "./backend-auth";
 import { attachBoardImages } from "./board-images";
 import { projectBoards, type BoardReplica, type BoardWriteOutcome } from "./project-board-store";
 import {
@@ -517,14 +518,25 @@ export function forgetBoardDelivery(sessionId: string): void {
   if (sessionId) projectBoards().setDeliveredDigest(sessionId, null);
 }
 
-export interface BoardToolset {
+/** The app tools that not every chat gets. */
+export interface ChatToolset {
   projectBoard: boolean;
   taskBatch: boolean;
+  callUser: boolean;
 }
 
-/** Which of ProjectBoard and TaskBatch a chat gets. Without a relay it gets both, and ProjectBoard explains why it cannot work. */
-export function boardToolset(sessionId: string, hint: string | null): BoardToolset {
+/**
+ * Which of those tools a chat gets now. ProjectBoard replaces TaskBatch in a
+ * board project; without a relay the chat gets both, and ProjectBoard explains
+ * why it cannot work. Calls run on Codex's voice service, so CallUser needs
+ * Codex signed in on this computer.
+ */
+export function chatToolset(sessionId: string, hint: string | null): ChatToolset {
   const store = projectBoards();
   const inBoardProject = !!store.projectFor(sessionId, hint);
-  return { projectBoard: inBoardProject, taskBatch: !inBoardProject || !store.relayBase };
+  return {
+    projectBoard: inBoardProject,
+    taskBatch: !inBoardProject || !store.relayBase,
+    callUser: readCodexAuthState().authenticated,
+  };
 }

@@ -38,7 +38,7 @@ import {
   handleProjectBoardTool,
   PROJECT_BOARD_TOOL_DESCRIPTION,
   PROJECT_BOARD_TOOL_INPUT,
-  type BoardToolset,
+  type ChatToolset,
 } from "./project-board-tool";
 import {
   AGENT_SESSION_TOOL_DESCRIPTION,
@@ -135,35 +135,37 @@ export const SOCKETAGENT_APP_TOOLS: SocketAgentAppToolManifest[] = [
   },
 ];
 
-/** The tool names a chat gets: ProjectBoard in a board project, TaskBatch otherwise (see boardToolset). */
-export function socketAgentAppToolNames(board: BoardToolset): string[] {
+/** The tool names a chat with [toolset] gets (see chatToolset). */
+export function socketAgentAppToolNames(toolset: ChatToolset): string[] {
   return SOCKETAGENT_APP_TOOLS.map((tool) => tool.name).filter((name) =>
-    (name !== "TaskBatch" || board.taskBatch) && (name !== "ProjectBoard" || board.projectBoard));
+    (name !== "TaskBatch" || toolset.taskBatch)
+    && (name !== "ProjectBoard" || toolset.projectBoard)
+    && (name !== "CallUser" || toolset.callUser));
 }
 
 interface CodexMcpRegistration {
   token: string;
   context: AppToolContext;
-  board: BoardToolset;
+  toolset: ChatToolset;
   transports: Map<string, StreamableHTTPServerTransport>;
 }
 
 const registrations = new Map<string, CodexMcpRegistration>();
 
 /**
- * Registers a per-process MCP endpoint for [context]. [board] fixes which of
- * ProjectBoard and TaskBatch it offers; the session registers again (with a
- * new app-server) when that changes.
+ * Registers a per-process MCP endpoint for [context]. [toolset] fixes which
+ * of the optional tools it offers; the session registers again (with a new
+ * app-server) when that changes.
  */
 export function registerCodexAppMcp(
   context: AppToolContext,
-  board: BoardToolset = { projectBoard: false, taskBatch: true },
+  toolset: ChatToolset,
 ): { token: string; unregister: () => void } {
   const token = randomBytes(32).toString("base64url");
   const registration: CodexMcpRegistration = {
     token,
     context,
-    board,
+    toolset,
     transports: new Map<string, StreamableHTTPServerTransport>(),
   };
   registrations.set(token, registration);
@@ -185,7 +187,7 @@ function unregisterCodexAppMcp(token: string): void {
   registration.transports.clear();
 }
 
-function createServer(context: AppToolContext, board: BoardToolset): McpServer {
+function createServer(context: AppToolContext, toolset: ChatToolset): McpServer {
   const server = new McpServer({
     name: "socketagent-app",
     version: "1.0.0",
@@ -329,11 +331,13 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
     async (args, extra) => run("NotifyUser", args, extra, (ctx) => handleNotifyUserTool(ctx, args)),
   );
 
-  server.registerTool(
-    "CallUser",
-    { title: "Call User", description: CALL_USER_TOOL_DESCRIPTION, inputSchema: CALL_USER_TOOL_INPUT },
-    async (args, extra) => run("CallUser", args, extra, (ctx) => handleCallUserTool(ctx, args)),
-  );
+  if (toolset.callUser) {
+    server.registerTool(
+      "CallUser",
+      { title: "Call User", description: CALL_USER_TOOL_DESCRIPTION, inputSchema: CALL_USER_TOOL_INPUT },
+      async (args, extra) => run("CallUser", args, extra, (ctx) => handleCallUserTool(ctx, args)),
+    );
+  }
 
   server.registerTool(
     "ScheduleTask",
@@ -361,7 +365,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
     async (args, extra) => run("ScheduleTask", args, extra, (ctx) => handleScheduleTaskTool(ctx, args)),
   );
 
-  if (board.taskBatch) {
+  if (toolset.taskBatch) {
     server.registerTool(
       "TaskBatch",
       {
@@ -386,7 +390,7 @@ function createServer(context: AppToolContext, board: BoardToolset): McpServer {
     );
   }
 
-  if (board.projectBoard) {
+  if (toolset.projectBoard) {
     server.registerTool(
       "ProjectBoard",
       {
@@ -592,7 +596,7 @@ export async function handleCodexAppMcpRequest(req: IncomingMessage, res: Server
       const sid = transport?.sessionId;
       if (sid) registration.transports.delete(sid);
     };
-    await createServer(registration.context, registration.board).connect(transport);
+    await createServer(registration.context, registration.toolset).connect(transport);
   }
 
   if (!transport) {

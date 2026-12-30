@@ -80,7 +80,7 @@ import type {
   DelegatedAgentLiveActivity,
 } from "./delegated-agent-types";
 import {
-  boardToolset,
+  chatToolset,
   commitBoardTurn,
   forgetBoardDelivery,
   handleProjectBoardTool,
@@ -89,6 +89,7 @@ import {
   PROJECT_BOARD_TOOL_INPUT,
   withBoardBlock,
   type BoardTurn,
+  type ChatToolset,
 } from "./project-board-tool";
 import { AGENT_SESSION_TOOL_DESCRIPTION, buildSocketAgentIntegrationInstructions, HTML_PLAN_TOOL_DESCRIPTION, REMEMBER_TOOL_DESCRIPTION } from "./socketagent-instructions";
 import { LIFETIME_GUIDANCE } from "./fleeting-sessions";
@@ -984,8 +985,8 @@ export class ClaudeSession {
   /** Digest of the board block this chat last received, kept in memory while it has no session ID. */
   private _boardDigest: string | null = null;
   private _boardDigestUnsaved = false;
-  /** Which board tools the running SDK process was started with. */
-  private _queryBoardTools: { projectBoard: boolean; taskBatch: boolean } | null = null;
+  /** Which optional tools the running SDK process was started with. */
+  private _queryToolset: ChatToolset | null = null;
   private _permissionMode: PermissionMode | null = null;  // the SDK's mode (e.g., "plan")
   // Super yolo: the SDK runs in bypassPermissions and every escalation that
   // still reaches canUseTool (Claude Code's own safety checks, explicit ask
@@ -3740,12 +3741,12 @@ export class ClaudeSession {
       commitBoardTurn(boardSessionId, this._boardDigest);
       this._boardDigestUnsaved = false;
     }
-    const boardTools = boardToolset(boardSessionId, this.projectBoardHint);
-    // The SDK fixes a process's tools when it starts. When a grant changed
-    // this chat's board tools, start a fresh process unless background work
-    // still needs the old one; the tool then appears on a later turn.
-    if (this.activeQuery && this.activeInputQueue && !this._isRunning && this._queryBoardTools
-      && JSON.stringify(this._queryBoardTools) !== JSON.stringify(boardTools) && !this._hasClaudeBackgroundWork()) {
+    const toolset = chatToolset(boardSessionId, this.projectBoardHint);
+    // The SDK fixes a process's tools when it starts. When this
+    // chat's optional tools changed, start a fresh process unless background
+    // work still needs the old one; the change then arrives on a later turn.
+    if (this.activeQuery && this.activeInputQueue && !this._isRunning && this._queryToolset
+      && JSON.stringify(this._queryToolset) !== JSON.stringify(toolset) && !this._hasClaudeBackgroundWork()) {
       this._querySettingsDirty = true;
     }
     await this._retireStaleProcess();
@@ -3853,7 +3854,7 @@ export class ClaudeSession {
         getAbortSignal: () => this.abortController?.signal,
         getProjectBoardHint: () => this.projectBoardHint,
       };
-      this._queryBoardTools = boardTools;
+      this._queryToolset = toolset;
 
       const appToolCalls = this.appToolCalls;
       // Build the MCP server with app-facing tools.
@@ -3921,12 +3922,14 @@ export class ClaudeSession {
             },
             async (args, extra) => appToolCalls.run("NotifyUser", args, extra, appToolContext, (ctx) => handleNotifyUserTool(ctx, args))
           ),
-          tool(
-            "CallUser",
-            CALL_USER_TOOL_DESCRIPTION,
-            CALL_USER_TOOL_INPUT,
-            async (args, extra) => appToolCalls.run("CallUser", args, extra, appToolContext, (ctx) => handleCallUserTool(ctx, args))
-          ),
+          ...(toolset.callUser ? [
+            tool(
+              "CallUser",
+              CALL_USER_TOOL_DESCRIPTION,
+              CALL_USER_TOOL_INPUT,
+              async (args, extra) => appToolCalls.run("CallUser", args, extra, appToolContext, (ctx) => handleCallUserTool(ctx, args))
+            ),
+          ] : []),
           tool(
             "ScheduleTask",
             "Schedule a Claude or Codex prompt to run automatically at a future time. Creates a new session in the specified directory and executes the prompt when the scheduled time arrives. The server runs 24/7 so the task will execute even if the app is closed. Use this when the user wants to defer a task to run later. Supports provider, model, effort, permission, recurrence, and session-reuse settings. With inSession, the prompt instead arrives in this session as a message when due, so this agent follows up itself with its full context and no separate run.",
@@ -3949,7 +3952,7 @@ export class ClaudeSession {
             },
             async (args, extra) => appToolCalls.run("ScheduleTask", args, extra, appToolContext, (ctx) => handleScheduleTaskTool(ctx, args)),
           ),
-          ...(boardTools.taskBatch ? [
+          ...(toolset.taskBatch ? [
             tool(
               "TaskBatch",
               "Manage SocketAgent session working tasks in bulk. Use one call for two or more task changes instead of repeatedly calling TaskCreate or TaskUpdate. Modes: replace the managed task set, upsert several tasks, delete several IDs, clear completed tasks, or list the managed set. Native Claude tasks remain untouched.",
@@ -3970,7 +3973,7 @@ export class ClaudeSession {
               async (args, extra) => appToolCalls.run("TaskBatch", args, extra, appToolContext, (ctx) => handleTaskBatchTool(ctx, args))
             ),
           ] : []),
-          ...(boardTools.projectBoard ? [
+          ...(toolset.projectBoard ? [
             tool(
               "ProjectBoard",
               PROJECT_BOARD_TOOL_DESCRIPTION,
@@ -4272,10 +4275,10 @@ export class ClaudeSession {
           "Speak",
           "ScheduleReminder",
           "NotifyUser",
-          "CallUser",
+          ...(toolset.callUser ? ["CallUser"] : []),
           "ScheduleTask",
-          ...(boardTools.taskBatch ? ["TaskBatch"] : []),
-          ...(boardTools.projectBoard ? ["ProjectBoard"] : []),
+          ...(toolset.taskBatch ? ["TaskBatch"] : []),
+          ...(toolset.projectBoard ? ["ProjectBoard"] : []),
           "AgentSession",
           "Computers",
           "Remember",

@@ -64,7 +64,7 @@ import {
 import { ConnectionFailureReporter, isBackendConnectionError } from "./backend-connection";
 import { stopAppMonitor, stopAppMonitorsForSession, type AppToolContext } from "./app-tool-handlers";
 import { registerCodexAppMcp, socketAgentAppToolNames } from "./codex-app-mcp";
-import { boardToolset, commitBoardTurn, prepareBoardTurn, type BoardToolset } from "./project-board-tool";
+import { chatToolset, commitBoardTurn, prepareBoardTurn, type ChatToolset } from "./project-board-tool";
 import { buildSocketAgentIntegrationInstructions } from "./socketagent-instructions";
 import { pendingSecureInputMessagesForSession, redactSecretsDeep, secureInputInventoryForAgent } from "./secure-input-store";
 import { SessionEventDelivery } from "./session-event-delivery";
@@ -474,7 +474,7 @@ export class GeminiSession {
   private configOptions: AcpConfigOption[] = [];
   private availableModelIds: string[] = [];
   private mcpRegistration: ReturnType<typeof registerCodexAppMcp> | null = null;
-  private boardTools: BoardToolset | null = null;
+  private toolset: ChatToolset | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private abortKillTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1206,8 +1206,8 @@ export class GeminiSession {
 
   private mcpServers() {
     if (!this.mcpRegistration) {
-      this.boardTools = boardToolset(this.sessionId || this._resumeSessionId || "", this.projectBoardHint);
-      this.mcpRegistration = registerCodexAppMcp(this.createAppToolContext(), this.boardTools);
+      this.toolset = chatToolset(this.sessionId || this._resumeSessionId || "", this.projectBoardHint);
+      this.mcpRegistration = registerCodexAppMcp(this.createAppToolContext(), this.toolset);
     }
     const port = process.env.PORT || "8085";
     return [{
@@ -1347,7 +1347,7 @@ export class GeminiSession {
   private instructions(): string {
     const parts = [buildSocketAgentIntegrationInstructions({
       mcpServerName: MCP_SERVER_NAME,
-      toolNames: socketAgentAppToolNames(this.boardTools ?? boardToolset(this.sessionId || "", this.projectBoardHint)),
+      toolNames: socketAgentAppToolNames(this.toolset ?? chatToolset(this.sessionId || "", this.projectBoardHint)),
       secureInventory: secureInputInventoryForAgent(this.sessionId || undefined, this.cwd),
       discoverMissingTools: true,
     })];
@@ -1875,7 +1875,7 @@ export class GeminiSession {
   private isSocketAgentAppTool(rawName: string): boolean {
     const prefix = `mcp_${MCP_SERVER_NAME}_`;
     if (!rawName.startsWith(prefix)) return false;
-    const tools = socketAgentAppToolNames(this.boardTools ?? boardToolset(this.sessionId || "", this.projectBoardHint));
+    const tools = socketAgentAppToolNames(this.toolset ?? chatToolset(this.sessionId || "", this.projectBoardHint));
     return tools.includes(rawName.slice(prefix.length));
   }
 
